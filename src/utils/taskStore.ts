@@ -79,6 +79,45 @@ export function normalizeClientDoc(raw: any, id: string): Client | null {
   if (!clientName.trim() && !code.trim()) return null;
 
   const duration = Number(raw.durationMonths);
+  const rawEndDate = asString(raw.endDate).trim();
+  const hasPositiveRawDuration =
+    raw.durationMonths !== undefined &&
+    raw.durationMonths !== null &&
+    raw.durationMonths !== '' &&
+    Number.isFinite(duration) &&
+    duration > 0;
+  // A bare legacy default `durationMonths: 1` without a recorded `endDate` is NOT verified
+  // as a recorded contract duration; Soomi (1 month + endDate 2026-12-10) IS recorded.
+  const hasRecordedDurationMonths =
+    hasPositiveRawDuration && (Boolean(rawEndDate) || duration !== 1);
+  const rawContractDurationDays = Number(raw.contractDurationDays);
+  const contractDurationDays =
+    raw.contractDurationDays !== undefined &&
+    raw.contractDurationDays !== null &&
+    raw.contractDurationDays !== '' &&
+    Number.isFinite(rawContractDurationDays) &&
+    rawContractDurationDays > 0
+      ? Math.round(rawContractDurationDays)
+      : undefined;
+  const contractStartDate = asString(raw.contractStartDate).trim() || undefined;
+  const contractEndDate = asString(raw.contractEndDate).trim() || undefined;
+  const assignedDepartment = asString(raw.assignedDepartment).trim() || undefined;
+
+  let departmentAssignments: Client['departmentAssignments'] | undefined = undefined;
+  if (raw.departmentAssignments && typeof raw.departmentAssignments === 'object') {
+    const cleaned: NonNullable<Client['departmentAssignments']> = {};
+    const validKeys = ['account_manager', 'social_media', 'seo', 'media_buying'] as const;
+    for (const key of validKeys) {
+      const val = raw.departmentAssignments[key];
+      if (typeof val === 'string' && val.trim()) {
+        cleaned[key] = val.trim();
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      departmentAssignments = cleaned;
+    }
+  }
+
   const rawCompany = asString(raw.companyName).trim();
   const companyName = (!rawCompany || rawCompany === 'AL - Ahly' || rawCompany === 'SYT' || rawCompany === 'Herak')
     ? 'رمّاح - Ramah'
@@ -90,12 +129,29 @@ export function normalizeClientDoc(raw: any, id: string): Client | null {
     code,
     clientName,
     companyName,
-    clientNumber: asString(raw.clientNumber),
+    clientNumber: asString(raw.clientNumber || raw.phone),
     groupName: asString(raw.groupName),
     contract: asString(raw.contract),
     startDate: asString(raw.startDate),
-    endDate: asString(raw.endDate),
-    durationMonths: Number.isFinite(duration) && duration > 0 ? duration : 1,
+    endDate: rawEndDate,
+    durationMonths: hasPositiveRawDuration ? duration : 1,
+    hasRecordedDurationMonths,
+    ...(contractStartDate ? { contractStartDate } : {}),
+    ...(contractEndDate ? { contractEndDate } : {}),
+    ...(contractDurationDays !== undefined ? { contractDurationDays } : {}),
+    ...(assignedDepartment ? { assignedDepartment } : {}),
+    ...(departmentAssignments ? { departmentAssignments } : { departmentAssignments: undefined }),
+    ...(Array.isArray(raw.assignedUserIds)
+      ? {
+          assignedUserIds: Array.from(
+            new Set(
+              raw.assignedUserIds
+                .filter((v: unknown): v is string => typeof v === 'string' && v.trim() !== '')
+                .map((v: string) => v.trim())
+            )
+          ).sort(),
+        }
+      : {}),
     caseStatus: raw.caseStatus || 'جديد',
     createdAt: asString(raw.createdAt),
     tasks: [],

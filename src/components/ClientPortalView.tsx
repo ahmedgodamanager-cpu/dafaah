@@ -16,11 +16,12 @@ import {
   Target,
   Copy,
   Check,
-  AlertTriangle
+  AlertTriangle,
+  Folder
 } from 'lucide-react';
-import { Client, TaskItem } from '../types';
-import { formatDateArabic, getDaysDifference } from '../utils/dateUtils';
-import { getPortalUrl } from '../utils/portalUtils';
+import { Client } from '../types';
+import { formatDateArabic } from '../utils/dateUtils';
+import { getPortalUrl, getClientDriveUrl, sanitizeClientForPortal } from '../utils/portalUtils';
 import { sortTasksByDueDate } from '../utils/taskStore';
 import { usePortalLink } from '../context/PortalLinkContext';
 import { toast } from 'react-hot-toast';
@@ -42,11 +43,19 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
   const [copiedLink, setCopiedLink] = useState(false);
   const getPortalLink = usePortalLink();
 
+  // Phase 6: defensively strip all credentials / internal metadata before any rendering.
+  const safeClient = useMemo(
+    () => (client ? sanitizeClientForPortal(client, { preserveIdForStaffShare: isStaffLoggedIn }) : null),
+    [client, isStaffLoggedIn]
+  );
+
+  const safeDriveUrl = useMemo(() => (safeClient ? getClientDriveUrl(safeClient) : ''), [safeClient]);
+
   // Calculate task statistics
   // All hooks run BEFORE the early return below: returning first and calling hooks afterwards
   // made React throw "Rendered fewer hooks than expected" when a shown client became unavailable.
   // Shared links show a saved copy of the tasks, which may predate the current sort order.
-  const tasks = useMemo(() => sortTasksByDueDate(client?.tasks || []), [client?.tasks]);
+  const tasks = useMemo(() => sortTasksByDueDate(safeClient?.tasks || []), [safeClient?.tasks]);
   
   const completedTasks = useMemo(() => tasks.filter(t => t.completed), [tasks]);
   const remainingTasks = useMemo(() => tasks.filter(t => !t.completed), [tasks]);
@@ -65,10 +74,10 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
       // Check title for (الشهر 1)
       if (task.title && (task.title.includes('(الشهر 1)') || task.title.includes('(الشهر الأول)'))) return true;
       // Default fallback: if client is 1 month or no month assigned, it belongs to first 30 days
-      if (client?.durationMonths === 1) return true;
+      if (safeClient?.durationMonths === 1) return true;
       return false;
     });
-  }, [tasks, client?.durationMonths]);
+  }, [tasks, safeClient?.durationMonths]);
 
   const first30Completed = useMemo(() => first30DaysTasks.filter(t => t.completed), [first30DaysTasks]);
   const first30Remaining = useMemo(() => first30DaysTasks.filter(t => !t.completed), [first30DaysTasks]);
@@ -92,9 +101,9 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
   }, [activeTab, first30DaysTasks, remainingTasks, completedTasks, tasks]);
 
   // If client is missing or an error occurred, render clean error screen immediately
-  if (!client || errorMessage) {
+  if (!safeClient || errorMessage) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-[#0f0f11] text-slate-900 dark:text-slate-100 flex flex-col justify-center items-center p-4 selection:bg-[#593BFE]/20" dir="rtl">
+      <div className="min-h-screen overflow-x-hidden bg-slate-50 dark:bg-[#0f0f11] text-slate-900 dark:text-slate-100 flex flex-col justify-center items-center p-4 selection:bg-[#593BFE]/20" dir="rtl">
         <div className="max-w-md w-full bg-white dark:bg-[#18181b] rounded-3xl p-8 border border-slate-200 dark:border-slate-800 shadow-xl text-center space-y-5">
           <div className="flex justify-center mb-1">
             <img src="/logo-light.png" alt="دفة - DEFFA CRM" className="block dark:hidden h-12 w-auto object-contain" />
@@ -140,13 +149,13 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
 
   // Opened from a portal link: the token is known. Staff previewing a client from the app get the
   // link from the data layer (which creates the portal page the first time).
-  const shareUrl = client.portalToken
-    ? getPortalUrl(client.portalToken)
+  const shareUrl = safeClient.portalToken
+    ? getPortalUrl(safeClient.portalToken)
     : null;
-  const canShare = !!shareUrl || (!!getPortalLink && !!client.id);
+  const canShare = !!shareUrl || (!!getPortalLink && !!safeClient.id);
 
   const handleCopyPortalLink = () => {
-    const publicUrl = shareUrl || (client.id ? getPortalLink?.(client.id) : null);
+    const publicUrl = shareUrl || (safeClient.id ? getPortalLink?.(safeClient.id) : null);
     if (!publicUrl) {
       toast.error('تعذر نسخ الرابط');
       return;
@@ -180,30 +189,31 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-[#0f0f11] text-slate-900 dark:text-slate-100 font-sans pb-16 selection:bg-[#593BFE]/20" dir="rtl">
+    <div className="min-h-screen overflow-x-hidden bg-slate-50 dark:bg-[#0f0f11] text-slate-900 dark:text-slate-100 font-sans pb-16 selection:bg-[#593BFE]/20" dir="rtl">
       
       {/* Top Banner / Navigation */}
-      <header className="sticky top-0 z-40 bg-white/80 dark:bg-[#18181b]/80 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+      <header className="sticky top-0 z-40 bg-white/85 dark:bg-[#18181b]/85 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             {isStaffLoggedIn && onBackToApp && (
               <button
                 type="button"
                 onClick={onBackToApp}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl transition-all cursor-pointer"
+                className="flex items-center gap-1.5 min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl transition-all cursor-pointer shrink-0"
+                title="العودة للوحة التحكم"
               >
-                <ArrowRight className="w-3.5 h-3.5" />
-                <span>العودة للوحة التحكم</span>
+                <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">العودة للوحة التحكم</span>
               </button>
             )}
 
-            <div className="flex items-center gap-2.5 sm:gap-3">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
               {/* Official App Logo */}
               <div className="flex items-center shrink-0">
                 <img
                   src="/logo-light.png"
                   alt="دفة - DEFFA CRM"
-                  className="block dark:hidden h-9 sm:h-10 w-auto object-contain filter drop-shadow-sm"
+                  className="block dark:hidden h-8 sm:h-10 w-auto object-contain filter drop-shadow-sm"
                   onError={(e) => {
                     const target = e.currentTarget;
                     if (target.dataset.triedFallback !== '1') {
@@ -215,7 +225,7 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                 <img
                   src="/logo-dark.png"
                   alt="دفة - DEFFA CRM"
-                  className="hidden dark:block h-9 sm:h-10 w-auto object-contain filter drop-shadow-sm"
+                  className="hidden dark:block h-8 sm:h-10 w-auto object-contain filter drop-shadow-sm"
                   onError={(e) => {
                     const target = e.currentTarget;
                     if (target.dataset.triedFallback !== '1') {
@@ -228,31 +238,33 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
 
               <div className="h-6 w-px bg-slate-200 dark:bg-slate-800 hidden sm:block" />
 
-              <div>
-                <span className="text-xs font-extrabold tracking-wider text-[#593BFE] uppercase block leading-none">
+              <div className="min-w-0">
+                <span className="text-[11px] sm:text-xs font-extrabold tracking-wider text-[#593BFE] uppercase block leading-tight truncate">
                   بوابة متابعة العميل
                 </span>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400">
                   لوحة متابعة شفافة ومباشرة
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/60">
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>للقراءة فقط (مباشر)</span>
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <span className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-full text-[10px] sm:text-[11px] font-bold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/60 whitespace-nowrap">
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">للقراءة فقط</span>
+              <span className="hidden sm:inline">للقراءة فقط (مباشر)</span>
             </span>
 
             {canShare && (
               <button
                 type="button"
                 onClick={handleCopyPortalLink}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 transition-all cursor-pointer"
+                className="flex items-center gap-1.5 min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-bold rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 transition-all cursor-pointer"
                 title="مشاركة رابط البوابة"
+                aria-label="مشاركة رابط البوابة"
               >
-                {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
+                {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
                 <span className="hidden sm:inline">{copiedLink ? 'تم النسخ!' : 'نسخ الرابط'}</span>
               </button>
             )}
@@ -261,54 +273,70 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
       </header>
 
       {/* Hero Header with Client & Company Details */}
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 pt-8">
-        <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-white via-white to-purple-50/40 dark:from-[#18181b] dark:via-[#18181b] dark:to-[#1e1a33] border border-slate-200/80 dark:border-slate-800 p-6 sm:p-8 shadow-sm">
+      <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-5 sm:pt-8">
+        <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-white via-white to-purple-50/40 dark:from-[#18181b] dark:via-[#18181b] dark:to-[#1e1a33] border border-slate-200/80 dark:border-slate-800 p-4 sm:p-8 shadow-sm">
           <div className="absolute top-0 right-0 w-80 h-80 bg-gradient-to-br from-[#593BFE]/10 to-indigo-500/5 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none" />
 
-          <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-6">
+          <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-5 sm:gap-6">
             
             {/* Client Info, with the client's logo first when it has one */}
             <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-5 min-w-0">
-              {client.logoUrl && (
-                <div className="flex h-20 sm:h-24 min-w-20 sm:min-w-24 max-w-48 sm:max-w-56 shrink-0 self-start sm:self-center items-center justify-center overflow-hidden rounded-2xl border border-slate-200/80 dark:border-slate-700 bg-white p-3 shadow-sm">
-                  <img src={client.logoUrl} alt={`لوجو ${client.clientName}`} className="h-full w-auto max-w-full object-contain" />
+              {safeClient.logoUrl && (
+                <div className="flex h-16 sm:h-24 min-w-16 sm:min-w-24 max-w-44 sm:max-w-56 shrink-0 self-start sm:self-center items-center justify-center overflow-hidden rounded-2xl border border-slate-200/80 dark:border-slate-700 bg-white p-2.5 sm:p-3 shadow-sm">
+                  <img src={safeClient.logoUrl} alt={`لوجو ${safeClient.clientName}`} className="h-full w-auto max-w-full object-contain" />
                 </div>
               )}
             <div className="space-y-3 min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                {client.companyName && (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-bold bg-[#593BFE]/10 text-[#593BFE] border border-[#593BFE]/20">
-                    <Building2 className="w-3.5 h-3.5" />
-                    <span>شركة: {client.companyName}</span>
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                {safeClient.companyName && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-xl text-[11px] sm:text-xs font-bold bg-[#593BFE]/10 text-[#593BFE] border border-[#593BFE]/20">
+                    <Building2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>شركة: {safeClient.companyName}</span>
                   </span>
                 )}
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                  <Layers className="w-3.5 h-3.5" />
-                  <span>باقة العقد: {client.contract}</span>
+                <span className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-xl text-[11px] sm:text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                  <Layers className="w-3.5 h-3.5 shrink-0" />
+                  <span>باقة العقد: {safeClient.contract}</span>
                 </span>
-                {client.startDate && (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
-                    <Calendar className="w-3.5 h-3.5" />
-                    <span>تاريخ البداية: {formatDateArabic(client.startDate)}</span>
+                {safeClient.startDate && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-xl text-[11px] sm:text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                    <Calendar className="w-3.5 h-3.5 shrink-0" />
+                    <span>تاريخ البداية: {formatDateArabic(safeClient.startDate)}</span>
                   </span>
                 )}
               </div>
 
               <div>
-                <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white">
-                  {client.clientName}
+                <h1 className="text-xl sm:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white break-words">
+                  {safeClient.clientName}
                 </h1>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
                   مرحباً بك في لوحة متابعة إنجاز وتسليمات مشروعك الرقمي. يتم تحديث البيانات فور إتمام كل مهمة.
                 </p>
               </div>
+
+              {safeDriveUrl && (
+                <div className="pt-1">
+                  <a
+                    href={safeDriveUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="portal-drive-link"
+                    className="inline-flex items-center gap-2 min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/70 transition-colors shadow-xs"
+                  >
+                    <Folder className="w-4 h-4 shrink-0" />
+                    <span>مجلد ملفات المشروع على Google Drive</span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                  </a>
+                </div>
+              )}
             </div>
             </div>
 
             {/* Overall Progress Hero Ring / Box */}
-            <div className="bg-white/80 dark:bg-slate-900/80 backdrop-blur-sm border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 flex flex-col items-center justify-center min-w-[220px] shadow-sm">
+            <div className="bg-white/80 dark:bg-slate-900/80 backdrop-blur-sm border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-col items-center justify-center w-full md:w-auto md:min-w-[220px] shadow-sm">
               <div className="flex items-center gap-2 mb-2 text-xs font-bold text-slate-500 dark:text-slate-400">
-                <Target className="w-4 h-4 text-[#593BFE]" />
+                <Target className="w-4 h-4 text-[#593BFE] shrink-0" />
                 <span>نسبة الإنجاز الكلية للمشروع</span>
               </div>
               <div className="text-4xl sm:text-5xl font-black font-mono text-[#593BFE] tracking-tight">
@@ -352,15 +380,15 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
       </div>
 
       {/* Featured Section: خطة الـ 30 يوم الأولى (مرحلة التأسيس والإطلاق) */}
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 mt-8">
-        <div className="rounded-3xl bg-gradient-to-r from-amber-500/10 via-purple-500/10 to-indigo-500/10 border-2 border-amber-500/30 dark:border-amber-500/20 p-6 sm:p-7 relative overflow-hidden shadow-sm">
+      <div className="max-w-6xl mx-auto px-3 sm:px-6 mt-6 sm:mt-8">
+        <div className="rounded-3xl bg-gradient-to-r from-amber-500/10 via-purple-500/10 to-indigo-500/10 border-2 border-amber-500/30 dark:border-amber-500/20 p-4 sm:p-7 relative overflow-hidden shadow-sm">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div>
+            <div className="min-w-0">
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-amber-500 text-white shadow-sm mb-2">
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 <span>التركيز الأساسي • خطة الـ 30 يوم الأولى</span>
               </div>
-              <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white">
+              <h2 className="text-lg sm:text-2xl font-black text-slate-900 dark:text-white">
                 مرحلة التأسيس والانطلاق الأولي (30 يوماً)
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1 max-w-2xl leading-relaxed">
@@ -369,7 +397,7 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
             </div>
 
             {/* 30-Day Progress Widget */}
-            <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-amber-200 dark:border-slate-800 shadow-sm min-w-[200px] shrink-0 text-center">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-amber-200 dark:border-slate-800 shadow-sm w-full md:w-auto md:min-w-[200px] shrink-0 text-center">
               <span className="text-xs font-bold text-slate-500 dark:text-slate-400 block mb-1">
                 إنجاز خطة الـ 30 يوماً
               </span>
@@ -391,7 +419,7 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
       </div>
 
       {/* Main Content Area: Tabs & Task Lists */}
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 mt-8">
+      <div className="max-w-6xl mx-auto px-3 sm:px-6 mt-6 sm:mt-8">
         
         {/* Navigation Filters */}
         <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
@@ -488,8 +516,8 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                     </div>
 
                     {/* Task Title & Details */}
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2 mb-1">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mb-1">
                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${catBadge.color}`}>
                           {catBadge.label}
                         </span>
@@ -507,7 +535,7 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                         )}
                       </div>
 
-                      <h4 className={`text-sm sm:text-base font-bold ${
+                      <h4 className={`text-sm sm:text-base font-bold break-words ${
                         task.completed 
                           ? 'text-slate-800 dark:text-slate-200' 
                           : 'text-slate-900 dark:text-white'
@@ -516,7 +544,7 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                       </h4>
 
                       {task.notes && (
-                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-xl">
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-xl break-words">
                           {task.notes}
                         </p>
                       )}
@@ -527,7 +555,7 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                   <div className="flex items-center gap-3 self-end sm:self-center shrink-0">
                     {task.completed ? (
                       <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                         <span>مكتملة بنجاح</span>
                         {task.completedAt && (
                           <span className="text-[10px] opacity-75 font-mono mr-1">
@@ -553,9 +581,9 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
       </div>
 
       {/* Helpful Footer */}
-      <footer className="max-w-6xl mx-auto px-4 sm:px-6 mt-16 text-center border-t border-slate-200 dark:border-slate-800 pt-8">
+      <footer className="max-w-6xl mx-auto px-3 sm:px-6 mt-12 sm:mt-16 text-center border-t border-slate-200 dark:border-slate-800 pt-8">
         <p className="text-xs text-slate-400 dark:text-slate-500">
-          تم إنشاء هذه البوابة للمتابعة الحصرية مع عملاء {client.companyName || 'الوكالة'}. جميع البيانات محدثة في الوقت الفعلي.
+          تم إنشاء هذه البوابة للمتابعة الحصرية مع عملاء {safeClient.companyName || 'الوكالة'}. جميع البيانات محدثة في الوقت الفعلي.
         </p>
       </footer>
 

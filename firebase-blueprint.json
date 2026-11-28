@@ -35,7 +35,12 @@
         "isLost": { "type": "boolean" },
         "renewalCount": { "type": "number" },
         "createdAt": { "type": "string" },
-        "createdBy": { "type": "string" }
+        "createdBy": { "type": "string" },
+        "assignedUserIds": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Denormalized unique list of UIDs from departmentAssignments plus createdBy for Firestore security rule enforcement."
+        }
       },
       "required": ["code", "clientName", "clientNumber", "groupName", "contract", "startDate", "durationMonths", "endDate", "caseStatus", "createdAt", "createdBy"]
     },

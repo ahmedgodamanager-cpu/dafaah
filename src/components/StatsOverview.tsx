@@ -7,7 +7,8 @@ import {
   TrendingUp,
   Filter,
   BarChart3,
-  SlidersHorizontal
+  SlidersHorizontal,
+  X
 } from 'lucide-react';
 import { Client, FilterState, DashboardConfig } from '../types';
 import { calculateClientProgress, getDaysDifference, getRemainingContractDays } from '../utils/dateUtils';
@@ -24,6 +25,8 @@ interface StatsOverviewProps {
   onOpenUpcomingTasks?: () => void;
   onOpenDelayedTasks?: () => void;
   onSelectClient?: (clientId: string) => void;
+  activeFilterCount?: number;
+  onClearFilters?: () => void;
 }
 
 export const StatsOverview: React.FC<StatsOverviewProps> = React.memo(({
@@ -34,7 +37,9 @@ export const StatsOverview: React.FC<StatsOverviewProps> = React.memo(({
   onOpenCustomizer,
   onOpenUpcomingTasks,
   onOpenDelayedTasks,
-  onSelectClient
+  onSelectClient,
+  activeFilterCount = 0,
+  onClearFilters,
 }) => {
   // Aggregate stats memoized to prevent redundant heavy recalculations
   const {
@@ -229,45 +234,45 @@ export const StatsOverview: React.FC<StatsOverviewProps> = React.memo(({
 
       {/* 4 Stat Cards */}
       {config.showStatsCards && (
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5 animate-in fade-in duration-200 print:grid-cols-4 print:gap-2 print:mb-4">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-3.5 animate-in fade-in duration-200 print:grid-cols-4 print:gap-2 print:mb-4">
           
           {/* Total Clients */}
-          <div className="bg-[var(--surface)] p-4 rounded-xl border border-slate-200/80 dark:border-slate-800 shadow-xs flex items-center justify-between">
-            <div>
-              <p className="text-xs font-semibold text-[var(--text-muted)]">إجمالي العملاء</p>
-              <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100 mt-1">{totalClients}</h3>
-              <div className="flex gap-1 mt-1.5">
-                <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/30 px-1.5 py-0.5 rounded">{activeClients} نشط</span>
-                <span className="text-[10px] font-bold text-slate-700 dark:text-slate-400 bg-[var(--surface-hover)] px-1.5 py-0.5 rounded">{holdClients} هولد</span>
-                <span className="text-[10px] font-bold text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-900/30 px-1.5 py-0.5 rounded">{lostClients} فقد</span>
+          <div className="bg-[var(--surface)] p-3 sm:p-4 rounded-xl border border-slate-200/80 dark:border-slate-800 shadow-xs flex items-start sm:items-center justify-between gap-2 min-w-0">
+            <div className="min-w-0">
+              <p className="text-[11px] sm:text-xs font-semibold text-[var(--text-muted)] truncate">إجمالي العملاء</p>
+              <h3 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100 mt-1">{totalClients}</h3>
+              <div className="flex flex-wrap gap-1 mt-1.5">
+                <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/30 px-1.5 py-0.5 rounded whitespace-nowrap">{activeClients} نشط</span>
+                <span className="text-[10px] font-bold text-slate-700 dark:text-slate-400 bg-[var(--surface-hover)] px-1.5 py-0.5 rounded whitespace-nowrap">{holdClients} هولد</span>
+                <span className="text-[10px] font-bold text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-900/30 px-1.5 py-0.5 rounded whitespace-nowrap">{lostClients} فقد</span>
               </div>
             </div>
-            <div className="p-2.5 bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 rounded-xl">
-              <Users className="w-5 h-5" />
+            <div className="p-2 sm:p-2.5 bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 rounded-xl shrink-0">
+              <Users className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
           </div>
 
           {/* Delayed Tasks */}
           <div 
             onClick={handleDelayedCardClick}
-            className={`p-4 rounded-xl border transition-all cursor-pointer ${
+            className={`p-3 sm:p-4 rounded-xl border transition-all cursor-pointer min-w-0 ${
               filterState.delayFilter === 'delayed_only' 
                 ? 'bg-rose-50 dark:bg-rose-900/30 border-rose-300 dark:border-rose-600 ring-2 ring-rose-400/20' 
                 : 'bg-[var(--surface)] border-slate-200/80 dark:border-slate-800 hover:border-rose-200 dark:hover:border-rose-700 shadow-xs'
             }`}
           >
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-xs font-semibold text-[var(--text-muted)]">التاسكات المتأخرة</p>
-                <h3 className={`text-xl font-bold mt-1 ${totalDelayedTasks > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-100'}`}>
+            <div className="flex items-start sm:items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] sm:text-xs font-semibold text-[var(--text-muted)] truncate">التاسكات المتأخرة</p>
+                <h3 className={`text-lg sm:text-xl font-bold mt-1 ${totalDelayedTasks > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-100'}`}>
                   {totalDelayedTasks}
                 </h3>
-                <p className="text-[11px] text-rose-600 dark:text-rose-400 font-medium mt-0.5">
+                <p className="text-[10px] sm:text-[11px] text-rose-600 dark:text-rose-400 font-medium mt-0.5">
                   {totalDelayedTasks > 0 ? 'تتطلب متابعة فورية' : 'لا يوجد تأخيرات'}
                 </p>
               </div>
-              <div className="p-2.5 bg-rose-50 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 rounded-xl">
-                <AlertTriangle className="w-5 h-5" />
+              <div className="p-2 sm:p-2.5 bg-rose-50 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 rounded-xl shrink-0">
+                <AlertTriangle className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
             </div>
           </div>
@@ -275,37 +280,37 @@ export const StatsOverview: React.FC<StatsOverviewProps> = React.memo(({
           {/* Due Soon */}
           <div 
             onClick={handleUpcomingCardClick}
-            className={`p-4 rounded-xl border transition-all cursor-pointer ${
+            className={`p-3 sm:p-4 rounded-xl border transition-all cursor-pointer min-w-0 ${
               filterState.delayFilter === 'upcoming_only' 
                 ? 'bg-amber-50 dark:bg-amber-900/30 border-amber-300 dark:border-amber-600 ring-2 ring-amber-400/20' 
                 : 'bg-[var(--surface)] border-slate-200/80 dark:border-slate-800 hover:border-amber-200 dark:hover:border-amber-700 shadow-xs'
             }`}
           >
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-xs font-semibold text-[var(--text-muted)]">مواعيد قريبة (3 أيام)</p>
-                <h3 className="text-xl font-bold text-amber-700 dark:text-amber-400 mt-1">{totalDueSoonTasks}</h3>
-                <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium mt-0.5">
+            <div className="flex items-start sm:items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] sm:text-xs font-semibold text-[var(--text-muted)] truncate">مواعيد قريبة (3 أيام)</p>
+                <h3 className="text-lg sm:text-xl font-bold text-amber-700 dark:text-amber-400 mt-1">{totalDueSoonTasks}</h3>
+                <p className="text-[10px] sm:text-[11px] text-amber-600 dark:text-amber-400 font-medium mt-0.5">
                   تستحق التسليم قريباً
                 </p>
               </div>
-              <div className="p-2.5 bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 rounded-xl">
-                <Clock className="w-5 h-5" />
+              <div className="p-2 sm:p-2.5 bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 rounded-xl shrink-0">
+                <Clock className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
             </div>
           </div>
 
           {/* Progress Rate */}
-          <div className="bg-[var(--surface)] p-4 rounded-xl border border-slate-200/80 dark:border-slate-800 shadow-xs flex items-center justify-between">
-            <div>
-              <p className="text-xs font-semibold text-[var(--text-muted)]">نسبة الإنجاز الكلية</p>
-              <h3 className="text-xl font-bold text-slate-900 dark:text-slate-100 mt-1">{overallProgressPercent}%</h3>
-              <p className="text-[11px] text-[var(--text-muted)] font-medium mt-0.5">
+          <div className="bg-[var(--surface)] p-3 sm:p-4 rounded-xl border border-slate-200/80 dark:border-slate-800 shadow-xs flex items-start sm:items-center justify-between gap-2 min-w-0">
+            <div className="min-w-0">
+              <p className="text-[11px] sm:text-xs font-semibold text-[var(--text-muted)] truncate">نسبة الإنجاز الكلية</p>
+              <h3 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100 mt-1">{overallProgressPercent}%</h3>
+              <p className="text-[10px] sm:text-[11px] text-[var(--text-muted)] font-medium mt-0.5">
                 {totalCompletedTasks} من {totalTasks} تاسك
               </p>
             </div>
-            <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400 rounded-xl">
-              <TrendingUp className="w-5 h-5" />
+            <div className="p-2 sm:p-2.5 bg-emerald-50 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400 rounded-xl shrink-0">
+              <TrendingUp className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
           </div>
 
@@ -413,12 +418,12 @@ export const StatsOverview: React.FC<StatsOverviewProps> = React.memo(({
           </div>
 
           {/* Dropdowns for Company, Contract & Status */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
             {/* Company Select */}
             <select
               value={filterState.company || ''}
               onChange={handleCompanyChange}
-              className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-[var(--border)] rounded-lg text-[var(--text)] font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="w-full sm:w-auto min-h-[38px] px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-[var(--border)] rounded-lg text-[var(--text)] font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="">اسم الشركة (الكل)</option>
               {COMPANY_OPTIONS.map((c) => (
@@ -432,7 +437,7 @@ export const StatsOverview: React.FC<StatsOverviewProps> = React.memo(({
             <select
               value={filterState.contract || ''}
               onChange={handleContractChange}
-              className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-[var(--border)] rounded-lg text-[var(--text)] font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="w-full sm:w-auto min-h-[38px] px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-[var(--border)] rounded-lg text-[var(--text)] font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="">نوع العقد (الكل)</option>
               {contractTypes.map(c => (
@@ -444,7 +449,7 @@ export const StatsOverview: React.FC<StatsOverviewProps> = React.memo(({
             <select
               value={filterState.status || ''}
               onChange={handleStatusChange}
-              className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-[var(--border)] rounded-lg text-[var(--text)] font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="w-full sm:w-auto min-h-[38px] px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-[var(--border)] rounded-lg text-[var(--text)] font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="">حالة العميل (الكل)</option>
               {statusTypes.map(s => (
@@ -456,13 +461,32 @@ export const StatsOverview: React.FC<StatsOverviewProps> = React.memo(({
             <select
               value={filterState.assignedEmployee || ''}
               onChange={handleEmployeeChange}
-              className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-[var(--border)] rounded-lg text-[var(--text)] font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="w-full sm:w-auto min-h-[38px] px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-[var(--border)] rounded-lg text-[var(--text)] font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
               <option value="">الموظف المسؤول (الكل)</option>
               {employeeOptions.map(emp => (
                 <option key={emp} value={emp}>{emp}</option>
               ))}
             </select>
+
+            {activeFilterCount > 0 && (
+              <div className="flex items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 font-bold font-mono tabular-nums">
+                  <Filter className="w-3 h-3" />
+                  <span>{activeFilterCount}</span>
+                </span>
+                {onClearFilters && (
+                  <button
+                    type="button"
+                    onClick={onClearFilters}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/25 font-bold transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <X className="w-3 h-3" />
+                    <span>مسح الفلاتر</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
         </div>

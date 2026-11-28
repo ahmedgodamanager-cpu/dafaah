@@ -10,6 +10,10 @@ import {
   waitForPendingWrites,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import {
+  isStagingDatabaseId,
+  resolveFirestoreDatabaseId,
+} from './utils/stagingConfig';
 
 // Silence internal Firestore stream error logging (e.g. quota backoff notices).
 // App code still reports real errors through utils/firebaseUtils.
@@ -18,6 +22,21 @@ try {
 } catch (e) {}
 
 const app = initializeApp(firebaseConfig);
+
+/**
+ * Active Firestore database ID:
+ * - Reads `VITE_FIRESTORE_DATABASE_ID` when configured (e.g. `staging`).
+ * - Defaults to production `ai-studio-accountcrm-24c5924c-d8aa-4e1e-8cdb-b688bd2c6e9e`.
+ */
+export const ACTIVE_FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+
+export const ACTIVE_FIRESTORE_DATABASE_ID = resolveFirestoreDatabaseId(
+  import.meta.env.VITE_FIRESTORE_DATABASE_ID,
+  firebaseConfig.firestoreDatabaseId
+);
+
+/** True ONLY when the app is connected to the isolated staging database (`staging`). */
+export const IS_STAGING_ENV = isStagingDatabaseId(ACTIVE_FIRESTORE_DATABASE_ID);
 
 /*
  * The data read from the database is kept in this browser (IndexedDB) and shared by the app's open
@@ -35,7 +54,7 @@ export const db = initializeFirestore(
     experimentalAutoDetectLongPolling: true,
     localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
   },
-  firebaseConfig.firestoreDatabaseId
+  ACTIVE_FIRESTORE_DATABASE_ID
 );
 export const auth = getAuth(app);
 

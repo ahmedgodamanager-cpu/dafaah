@@ -2,6 +2,8 @@ import { collection, getDocs, doc, writeBatch, setDoc, updateDoc } from 'firebas
 import { getTodayStr, toLocalDateStr } from './dateUtils';
 import { db } from '../firebase';
 import { TaskItem, ClientActivity } from '../types';
+import { toast } from 'react-hot-toast';
+import { getArabicErrorMessage } from './errorMessages';
 
 export interface RestoredTaskDetail {
   clientId: string;
@@ -94,20 +96,12 @@ export const recoverCompletedTasksFromLogs = async (): Promise<boolean> => {
     }
 
     console.log(`✅ تمت عملية الاسترجاع بنجاح! تم استعادة ${recoveredCount} مهمة.`);
-    try {
-      window.alert(`✅ تمت عملية الاسترجاع بنجاح! تم استعادة ${recoveredCount} مهمة.`);
-    } catch {
-      // alert might be suppressed in some browser iframe contexts
-    }
+    toast.success(`تمت عملية الاسترجاع بنجاح! تم استعادة ${recoveredCount} مهمة.`);
     return true;
 
   } catch (error) {
     console.error("حدث خطأ أثناء استرجاع المهام:", error);
-    try {
-      window.alert("❌ حدث خطأ أثناء الاسترجاع. يرجى مراجعة الـ Console للتفاصيل.");
-    } catch {
-      // alert might be suppressed in some browser iframe contexts
-    }
+    toast.error(getArabicErrorMessage(error, { context: 'save' }));
     return false;
   }
 };
@@ -298,7 +292,7 @@ export async function recoverCompletedTasksFromActivities(): Promise<EmergencyRe
   } catch (err: any) {
     console.error('Error in emergency task recovery:', err);
     report.success = false;
-    report.error = err?.message || String(err);
+    report.error = getArabicErrorMessage(err, { context: 'save' });
     return report;
   }
 }

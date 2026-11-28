@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { X, PlusCircle, Users, Calendar, Phone, Link2, FileText, CheckSquare, Building2, Folder, ExternalLink, Crown } from 'lucide-react';
+import { X, PlusCircle, Users, Calendar, Phone, Link2, FileText, CheckSquare, Building2, Folder, ExternalLink, Crown, Layers } from 'lucide-react';
 import { Client, TaskItem, CompanyType } from '../types';
 import { createDefaultCoreTasks, COMPANY_OPTIONS, DRIVE_LINKS } from '../data/initialClients';
+import { TASK_TEMPLATES, TaskTemplateId, generateTasksFromTemplate } from '../data/taskTemplates';
+import { getDepartmentLabelAr } from '../utils/escalationUtils';
 import { getContractEndDate, parseDate, formatDateToYYYYMMDD, getTodayStr } from '../utils/dateUtils';
 import { useAuth } from '../context/AuthContext';
 import { checkClientDuplication } from '../utils/clientValidation';
-import { isAdminUser } from '../utils/userStatusUtils';
+import { isAdminUser, resolveEffectiveRole } from '../utils/userStatusUtils';
+import { sanitizeSafeExternalUrl } from '../utils/portalUtils';
 import { transferClientToUser } from '../utils/clientTransfer';
 import { notifyWriteError } from '../utils/firebaseUtils';
 import type { EscalationRecipient } from '../utils/escalationUtils';
@@ -53,7 +56,9 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
 }) => {
   // Local calendar date (the UTC date is a day behind between 00:00 and 03:00 in UTC+3).
   const todayStr = getTodayStr();
-  const { user, profile } = useAuth();
+  const { user, profile, claimRole } = useAuth();
+  const effectiveRole = resolveEffectiveRole(claimRole, profile?.role).role;
+  const canEditDriveUrl = effectiveRole === 'admin' || effectiveRole === 'account_manager';
 
   const [code, setCode] = useState(`SCHTE${Math.floor(1000 + Math.random() * 9000)}`);
   const [clientName, setClientName] = useState('');
@@ -74,11 +79,14 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
   const [caseStatus, setCaseStatus] = useState<'نشط' | 'hold' | 'مكتمل' | 'جديد' | 'قيد المراجعة' | 'مؤجل'>('نشط');
   const [briefLink, setBriefLink] = useState('');
   const [whatsappGroupLink, setWhatsappGroupLink] = useState('');
+  const [driveUrl, setDriveUrl] = useState('');
   const [driveFolderUrl, setDriveFolderUrl] = useState(DRIVE_LINKS.MAIN);
   const [planLinks, setPlanLinks] = useState<{ title: string; url: string }[]>([]);
   const [themeColor, setThemeColor] = useState('slate');
   const [notes, setNotes] = useState('');
   const [autoAddDefaultTasks, setAutoAddDefaultTasks] = useState(true);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<TaskTemplateId | 'none'>('none');
+  const [showTemplatePreview, setShowTemplatePreview] = useState(false);
 
   const DRAFT_KEY = 'crm_add_client_draft';
 
@@ -101,11 +109,14 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
     setCaseStatus('نشط');
     setBriefLink('');
     setWhatsappGroupLink('');
+    setDriveUrl('');
     setDriveFolderUrl(DRIVE_LINKS.MAIN);
     setPlanLinks([]);
     setThemeColor('slate');
     setNotes('');
     setAutoAddDefaultTasks(true);
+    setSelectedTemplateId('none');
+    setShowTemplatePreview(false);
   };
 
   // Safe close handler that resets form state to prevent data leakage
@@ -143,6 +154,7 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
       setCaseStatus(clientToEdit.caseStatus || 'نشط');
       setBriefLink(clientToEdit.briefLink || '');
       setWhatsappGroupLink(clientToEdit.whatsappGroupLink || '');
+      setDriveUrl(clientToEdit.driveUrl || '');
       setDriveFolderUrl(clientToEdit.driveFolderUrl || DRIVE_LINKS.MAIN);
       // Copies: the inputs below must not change the client objects the rest of the app shows.
       setPlanLinks((clientToEdit.planLinks || []).map(l => ({ ...l })));
@@ -171,6 +183,7 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
           if (draft.caseStatus) setCaseStatus(draft.caseStatus);
           if (draft.briefLink) setBriefLink(draft.briefLink);
           if (draft.whatsappGroupLink) setWhatsappGroupLink(draft.whatsappGroupLink);
+          if (draft.driveUrl) setDriveUrl(draft.driveUrl);
           if (draft.driveFolderUrl) setDriveFolderUrl(draft.driveFolderUrl);
           if (draft.planLinks) setPlanLinks(draft.planLinks);
           if (draft.themeColor) setThemeColor(draft.themeColor);
@@ -192,12 +205,12 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
       const draft = {
         code, clientName, companyName, clientNumber, groupName, isVip,
         contract, contractDate, economyFullPackageMonths, economyMediaMonths, influencer, startDate, durationMonths, caseStatus,
-        briefLink, whatsappGroupLink, driveFolderUrl, planLinks,
+        briefLink, whatsappGroupLink, driveUrl, driveFolderUrl, planLinks,
         themeColor, notes, autoAddDefaultTasks
       };
       localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
     }
-  }, [isOpen, clientToEdit, code, clientName, companyName, clientNumber, groupName, isVip, contract, contractDate, economyFullPackageMonths, economyMediaMonths, influencer, startDate, durationMonths, caseStatus, briefLink, whatsappGroupLink, driveFolderUrl, planLinks, themeColor, notes, autoAddDefaultTasks]);
+  }, [isOpen, clientToEdit, code, clientName, companyName, clientNumber, groupName, isVip, contract, contractDate, economyFullPackageMonths, economyMediaMonths, influencer, startDate, durationMonths, caseStatus, briefLink, whatsappGroupLink, driveUrl, driveFolderUrl, planLinks, themeColor, notes, autoAddDefaultTasks]);
 
   if (!isOpen) return null;
 
@@ -211,7 +224,7 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
     e.preventDefault();
     if (isSaving) return;
     if (!clientName.trim()) {
-      alert('الرجاء أدخل اسم العميل');
+      toast.error('الرجاء إدخال اسم العميل');
       return;
     }
 
@@ -233,7 +246,7 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
     );
 
     if (validation.isDuplicate && validation.errorMessage) {
-      alert(validation.errorMessage);
+      toast.error(validation.errorMessage);
       return;
     }
 
@@ -248,9 +261,17 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
     );
 
     if (isDuplicateName) {
-      alert('عذراً، اسم هذا العميل مسجل بالفعل لعميل آخر.');
+      toast.error('عذراً، اسم هذا العميل مسجل بالفعل لعميل آخر.');
       return;
     }
+
+    // Validate dedicated client Drive URL if entered by Admin / Account Manager
+    const trimmedDriveUrl = driveUrl.trim();
+    if (canEditDriveUrl && trimmedDriveUrl && !sanitizeSafeExternalUrl(trimmedDriveUrl)) {
+      toast.error('رابط مجلد Google Drive غير صالح. يرجى إدخال رابط يبدأ بـ https://');
+      return;
+    }
+    const sanitizedDriveUrl = trimmedDriveUrl ? sanitizeSafeExternalUrl(trimmedDriveUrl) : '';
 
     const effectiveDurationMonths = contract === 'الاقتصادية' ? economyFullPackageMonths + economyMediaMonths : Number(durationMonths);
 
@@ -300,6 +321,7 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
           : undefined,
         briefLink,
         whatsappGroupLink,
+        ...(canEditDriveUrl ? { driveUrl: sanitizedDriveUrl } : {}),
         driveFolderUrl,
         planLinks,
         themeColor,
@@ -349,7 +371,13 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
     // One id for the client AND its tasks (two separate Date.now() calls could differ by a
     // millisecond, giving tasks ids that did not belong to their client).
     const newClientId = `cli-${Date.now()}`;
-    if (autoAddDefaultTasks || isFullPkg) {
+    if (selectedTemplateId !== 'none') {
+      defaultTasks = generateTasksFromTemplate(selectedTemplateId, startDate, {
+        assignee: profile?.name || user?.displayName || undefined,
+        createdBy: user?.uid,
+        idPrefix: `${newClientId}_tpl`,
+      });
+    } else if (autoAddDefaultTasks || isFullPkg) {
       defaultTasks = createDefaultCoreTasks(newClientId, startDate, endDateStr, contract, effectiveDurationMonths, economyFullPackageMonths, economyMediaMonths);
     }
 
@@ -380,6 +408,7 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
       accumulatedHoldDays: 0,
       briefLink,
       whatsappGroupLink,
+      ...(canEditDriveUrl && sanitizedDriveUrl ? { driveUrl: sanitizedDriveUrl } : {}),
       driveFolderUrl,
       planLinks,
       themeColor,
@@ -663,10 +692,45 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
               />
             </div>
 
-            {/* Drive Folder Link */}
+            {/* Dedicated Client Google Drive Link (Admin & Account Manager editable only; empty when unset) */}
+            {canEditDriveUrl ? (
+              <div className="md:col-span-2">
+                <label className="block font-bold text-[var(--text)] mb-1">
+                  رابط مجلد Google Drive الخاص بالعميل (اختياري)
+                </label>
+                <div className="relative">
+                  <input
+                    type="url"
+                    dir="ltr"
+                    value={driveUrl || ''}
+                    onChange={(e) => setDriveUrl(e.target.value)}
+                    placeholder="https://drive.google.com/drive/folders/..."
+                    className="w-full px-3 py-2 border border-[var(--border)] bg-white dark:bg-slate-800 text-[var(--text)] rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-left pl-8"
+                  />
+                  <Folder className="w-4 h-4 text-emerald-500 absolute left-2.5 top-2.5" />
+                </div>
+                <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                  يظهر هذا الرابط في صفحة تفاصيل العميل وبوابة العميل فقط عند إدخاله (اتركه فارغاً إذا لم يكن متوفراً بعد).
+                </p>
+              </div>
+            ) : driveUrl ? (
+              <div className="md:col-span-2">
+                <label className="block font-bold text-[var(--text)] mb-1">
+                  رابط مجلد Google Drive الخاص بالعميل
+                </label>
+                <div className="w-full px-3 py-2 border border-[var(--border)] bg-slate-50 dark:bg-slate-800/60 text-[var(--text-muted)] rounded-xl font-mono text-[11px] truncate" dir="ltr">
+                  {driveUrl}
+                </div>
+                <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                  تعديل رابط مجلد Drive متاح لمدير النظام ومدير الحساب فقط.
+                </p>
+              </div>
+            ) : null}
+
+            {/* Legacy Shared Drive Folder Link */}
             <div className="md:col-span-2">
               <label className="block font-bold text-[var(--text)] mb-1">
-                رابط مجلد Google Drive للعميل
+                مجلد Drive العام للفريق (افتراضي)
               </label>
               <div className="relative">
                 <input
@@ -770,7 +834,8 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
               <input
                 type="checkbox"
                 id="autoTasks"
-                checked={autoAddDefaultTasks}
+                checked={autoAddDefaultTasks && selectedTemplateId === 'none'}
+                disabled={selectedTemplateId !== 'none'}
                 onChange={(e) => setAutoAddDefaultTasks(e.target.checked)}
                 className="w-4 h-4 text-indigo-600 rounded-xs"
               />
@@ -779,6 +844,65 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
               </label>
             </div>
           </div>
+
+          {/* Phase 3: Standard Package Task Template Picker & Live Preview (New Client Only) */}
+          {!clientToEdit && (
+            <div className="bg-[var(--surface-hover)] p-3.5 rounded-xl border border-[var(--border)] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-black text-[var(--text)] flex items-center gap-1.5">
+                  <Layers className="w-4 h-4 text-indigo-500" />
+                  تطبيق قالب مهام قياسي للباقة (اختياري)
+                </label>
+                {selectedTemplateId !== 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowTemplatePreview((v) => !v)}
+                    className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    {showTemplatePreview ? 'إخفاء معاينة المهام' : 'معاينة المهام المولّدة'}
+                  </button>
+                )}
+              </div>
+
+              <select
+                value={selectedTemplateId}
+                onChange={(e) => {
+                  const val = e.target.value as TaskTemplateId | 'none';
+                  setSelectedTemplateId(val);
+                  if (val !== 'none') setShowTemplatePreview(true);
+                }}
+                className="w-full px-3 py-2 text-xs font-bold border border-[var(--border)] bg-white dark:bg-slate-800 text-[var(--text)] rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                <option value="none">بدون قالب قياسي (استخدم الرحلة الافتراضية)</option>
+                {TASK_TEMPLATES.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    {tpl.nameAr} ({tpl.tasks.length} مهام)
+                  </option>
+                ))}
+              </select>
+
+              {selectedTemplateId !== 'none' && showTemplatePreview && (
+                <div className="max-h-44 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
+                  {generateTasksFromTemplate(selectedTemplateId, startDate, { idPrefix: 'form_preview' }).map(
+                    (t, idx) => (
+                      <div key={t.id} className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                        <div className="min-w-0 truncate">
+                          <span className="font-mono text-[var(--text-muted)] ml-1.5">#{idx + 1}</span>
+                          <span className="font-bold text-[var(--text)]">{t.title}</span>
+                          <span className="mr-2 px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">
+                            {getDepartmentLabelAr(t.category)}
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                          {t.dueDate}
+                        </span>
+                      </div>
+                    )
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Modal Actions */}
           <div className="pt-4 border-t border-[var(--border)] flex items-center justify-end gap-2">

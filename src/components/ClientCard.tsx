@@ -1,4 +1,4 @@
-import React, { useMemo, useCallback } from 'react';
+import React, { useMemo, useCallback, useState } from 'react';
 import { 
   Folder, 
   MessageSquare, 
@@ -10,14 +10,24 @@ import {
   Trash2, 
   Archive, 
   ArchiveRestore,
-  Link as LinkIcon
+  Link as LinkIcon,
+  Eye,
+  Key,
+  PauseCircle,
+  Phone,
 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { Client, DashboardConfig } from '../types';
 import { getWhatsAppLink, getDaysDifference, getRemainingContractDays, formatDateArabic } from '../utils/dateUtils';
+import { NO_CONTACT_NUMBER_LABEL, getClientContactNumber, getClientContactWhatsAppHref } from '../utils/clientContact';
+import { isClientOnHold, isTaskOnHold, getEffectiveHoldReason } from '../utils/holdUtils';
 import { usePortalLink } from '../context/PortalLinkContext';
 import { VipBadge } from './VipBadge';
 import { useAuth } from '../context/AuthContext';
+import { isManagerUser, mapLegacyRole } from '../utils/userStatusUtils';
+import { canViewClientContactNumber } from '../utils/departmentScope';
+import { ClientCredentialsModal } from './ClientCredentialsModal';
+import { getClientDriveUrl } from '../utils/portalUtils';
 
 export interface ClientCardProps {
   client: Client;
@@ -69,9 +79,16 @@ export const ClientCard: React.FC<ClientCardProps> = React.memo(({
   dashboardConfig,
   usersMap,
 }) => {
-  const { profile } = useAuth();
-  const effectiveRole = currentUserRole || profile?.role;
-  const canShowAssignedBadge = effectiveRole === 'admin' || effectiveRole === 'account_manager_head';
+  const { user, profile, claimRole, effectiveRole } = useAuth();
+  const [isCredentialsOpen, setIsCredentialsOpen] = useState(false);
+  const canSeeContactNumber = canViewClientContactNumber(profile);
+  const resolvedRole = currentUserRole ? mapLegacyRole(currentUserRole) : undefined;
+  const canShowAssignedBadge = resolvedRole
+    ? (resolvedRole === 'admin' || resolvedRole === 'department_head' || resolvedRole === 'account_manager')
+    : isManagerUser(user, profile, claimRole);
+  const activeRoleForPortal = resolvedRole || effectiveRole;
+  const canManagePortals =
+    activeRoleForPortal === 'admin' || activeRoleForPortal === 'account_manager';
 
   const assignedPersonName = useMemo(() => {
     // 1. If createdBy matches a registered user in usersMap, that is the true owner/creator
@@ -128,11 +145,12 @@ export const ClientCard: React.FC<ClientCardProps> = React.memo(({
     let delayed = 0;
     let dueSoon = 0;
 
+    const clientHeld = isClientOnHold(client);
     for (let i = 0; i < total; i++) {
       const task = tasks[i];
       if (task.completed) {
         completed++;
-      } else {
+      } else if (!clientHeld && !isTaskOnHold(task, client)) {
         const daysDiff = getDaysDifference(task.dueDate, refDate);
         if (daysDiff < 0) {
           delayed++;
@@ -153,16 +171,17 @@ export const ClientCard: React.FC<ClientCardProps> = React.memo(({
       dueSoonTasks: dueSoon,
       progressPercent: progress,
     };
-  }, [client.tasks, client.caseStatus, client.holdStartDate]);
+  }, [client.tasks, client.caseStatus, client.isOnHold, client.holdStartDate]);
 
   const overdueTasks = useMemo(() => {
+    if (isClientOnHold(client)) return [];
     const tasks = client.tasks || [];
     let refDate = new Date();
     if (client.caseStatus === 'hold' && client.holdStartDate) {
       refDate = new Date(client.holdStartDate);
     }
-    return tasks.filter(t => !t.completed && getDaysDifference(t.dueDate, refDate) < 0);
-  }, [client.tasks, client.caseStatus, client.holdStartDate]);
+    return tasks.filter(t => !t.completed && !isTaskOnHold(t, client) && getDaysDifference(t.dueDate, refDate) < 0);
+  }, [client.tasks, client.caseStatus, client.isOnHold, client.holdStartDate]);
 
   const waOverdueLink = useMemo(() => {
     if (!client.clientNumber) return '#';
@@ -218,10 +237,33 @@ ${taskListPreview}${moreTasksText}
     onSelect(client.id);
   }, [onSelect, client.id]);
 
+  const handleCardKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      const target = e.target as HTMLElement | null;
+      if (target && target !== e.currentTarget && target.closest('button, a, input, select, textarea')) {
+        return;
+      }
+      e.preventDefault();
+      onSelect(client.id);
+    }
+  }, [onSelect, client.id]);
+
+  const handleViewDetailsClick = useCallback((e: React.MouseEvent) => {
+    e.stopPropagation();
+    onSelect(client.id);
+  }, [onSelect, client.id]);
+
+  const handleOpenCredentialsClick = useCallback((e: React.MouseEvent) => {
+    e.stopPropagation();
+    setIsCredentialsOpen(true);
+  }, []);
+
+  const safeDriveUrl = useMemo(() => getClientDriveUrl(client), [client]);
+
   const handleDriveClick = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!client.driveFolderUrl) e.preventDefault();
-  }, [client.driveFolderUrl]);
+    if (!safeDriveUrl) e.preventDefault();
+  }, [safeDriveUrl]);
 
   const handleWhatsAppClick = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
@@ -309,18 +351,23 @@ ${taskListPreview}${moreTasksText}
   }, [onClientDrop, onDrop, client.id]);
 
   return (
+    <>
     <div 
+      role="button"
+      tabIndex={0}
+      aria-label={`عرض تفاصيل العميل ${client.clientName}`}
       draggable={draggable}
       onDragStart={handleDragStartInternal}
       onDragOver={handleDragOverInternal}
       onDragEnd={handleDragEndInternal}
       onDrop={handleDropInternal}
       onClick={handleCardClick}
+      onKeyDown={handleCardKeyDown}
       data-client-card
       style={{ breakInside: 'avoid', pageBreakInside: 'avoid' }}
       className={`relative p-5 flex flex-col justify-between overflow-hidden group cursor-pointer transition-all duration-300 ease-out gap-4.5 min-w-[320px]
       bg-[#F8F8F8] dark:bg-[#121212] border border-gray-200 dark:border-gray-800 rounded-2xl shadow-sm hover:shadow-md
-      hover:border-[#593BFE]/40 hover:-translate-y-1
+      hover:border-[#593BFE]/40 hover:-translate-y-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#593BFE]
       print:break-inside-avoid print:w-full print:bg-white print:border-gray-300 print:text-black print:shadow-none print:transform-none print:m-0 print:p-4 print:overflow-visible
       ${
         client.isVip
@@ -348,17 +395,30 @@ ${taskListPreview}${moreTasksText}
               {client.isVip && <VipBadge size="sm" />}
             </div>
 
-            {/* Sub-label: First Month Badge */}
-            {isFirstMonth && (
-              <div className="mt-1.5 flex items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold text-white bg-[#593BFE] shadow-xs print:bg-white print:border print:border-[#593BFE] print:text-[#593BFE] shrink-0 whitespace-nowrap">
-                  <img 
-                    src="/star-3d.png" 
-                    alt="نجمة الشهر الأول" 
-                    className="w-3.5 h-3.5 object-contain inline-block drop-shadow-xs select-none" 
-                  />
-                  <span>الشهر الأول</span>
-                </span>
+            {/* Sub-label: First Month & Formal Hold Badge */}
+            {(isFirstMonth || isClientOnHold(client)) && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                {isFirstMonth && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold text-white bg-[#593BFE] shadow-xs print:bg-white print:border print:border-[#593BFE] print:text-[#593BFE] shrink-0 whitespace-nowrap">
+                    <img 
+                      src="/star-3d.png" 
+                      alt="نجمة الشهر الأول" 
+                      className="w-3.5 h-3.5 object-contain inline-block drop-shadow-xs select-none" 
+                    />
+                    <span>الشهر الأول</span>
+                  </span>
+                )}
+                {isClientOnHold(client) && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35 shrink-0 max-w-full truncate"
+                    title={getEffectiveHoldReason(null, client)}
+                  >
+                    <PauseCircle className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span className="truncate">
+                      معلق{client.holdReason ? `: ${client.holdReason}` : ' (SLA متوقف)'}
+                    </span>
+                  </span>
+                )}
               </div>
             )}
 
@@ -408,10 +468,48 @@ ${taskListPreview}${moreTasksText}
           )}
         </div>
 
+        {/* Visible Contact Number Row (Admin & Account Manager only) */}
+        {canSeeContactNumber && (() => {
+          const contactNumber = getClientContactNumber(client);
+          const directWaHref = getClientContactWhatsAppHref(client);
+          return (
+            <div className="flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-xl bg-white dark:bg-[#1A1A1A] border border-gray-200 dark:border-gray-700/80">
+              {contactNumber ? (
+                <>
+                  <span className="inline-flex items-center gap-1.5 text-gray-700 dark:text-gray-200 font-mono font-semibold min-w-0 truncate">
+                    <Phone className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span dir="ltr" className="truncate select-all">
+                      {contactNumber}
+                    </span>
+                  </span>
+                  {directWaHref && (
+                    <a
+                      href={directWaHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors shrink-0"
+                      title={`مراسلة ${client.clientName} عبر واتساب (${contactNumber})`}
+                    >
+                      <MessageSquare className="w-3 h-3 shrink-0" />
+                      <span>واتساب</span>
+                    </a>
+                  )}
+                </>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400">
+                  <Phone className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                  <span>{NO_CONTACT_NUMBER_LABEL}</span>
+                </span>
+              )}
+            </div>
+          );
+        })()}
+
       </div>
 
       {/* Dates & Duration (Flexbox Row) */}
-      <div className="flex items-center justify-between py-2.5 px-3.5 rounded-xl bg-white dark:bg-[#1A1A1A] border border-gray-200 dark:border-gray-700 print:bg-white print:border-gray-300 print:text-black text-xs shadow-2xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 px-3 sm:px-3.5 rounded-xl bg-white dark:bg-[#1A1A1A] border border-gray-200 dark:border-gray-700 print:bg-white print:border-gray-300 print:text-black text-xs shadow-2xs">
         <div className="flex items-center gap-1.5 text-gray-500 dark:text-gray-400 print:text-gray-700">
           <CalendarDays className="w-3.5 h-3.5 text-[#593BFE] print:text-gray-500 shrink-0" />
           <span>البداية:</span>
@@ -447,17 +545,19 @@ ${taskListPreview}${moreTasksText}
                 <span className="text-red-500 dark:text-rose-400 font-bold print:text-rose-600 text-[11px] font-mono">
                   ({stats.delayedTasks} متأخر)
                 </span>
-                <a
-                  href={client.clientNumber ? waOverdueLink : '#'}
-                  target={client.clientNumber ? '_blank' : '_self'}
-                  rel="noopener noreferrer"
-                  onClick={handleWhatsAppClick}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors shadow-2xs group/wa"
-                  title="فتح محادثة واتساب مع رسالة جاهزة بالمهام المتأخرة"
-                >
-                  <MessageSquare className="w-3 h-3 text-emerald-600 dark:text-emerald-400 group-hover/wa:scale-110 transition-transform" />
-                  <span>تنبيه واتساب</span>
-                </a>
+                {canSeeContactNumber && (
+                  <a
+                    href={client.clientNumber ? waOverdueLink : '#'}
+                    target={client.clientNumber ? '_blank' : '_self'}
+                    rel="noopener noreferrer"
+                    onClick={handleWhatsAppClick}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors shadow-2xs group/wa"
+                    title="فتح محادثة واتساب مع رسالة جاهزة بالمهام المتأخرة"
+                  >
+                    <MessageSquare className="w-3 h-3 text-emerald-600 dark:text-emerald-400 group-hover/wa:scale-110 transition-transform" />
+                    <span>تنبيه واتساب</span>
+                  </a>
+                )}
               </div>
             ) : stats.totalTasks > 0 && stats.progressPercent === 100 ? (
               <span className="text-[#593BFE] font-bold print:text-emerald-700 text-[11px]">
@@ -485,61 +585,74 @@ ${taskListPreview}${moreTasksText}
       </div>
 
       {/* Action Buttons & Management */}
-      <div className="pt-3 border-t border-gray-200 dark:border-gray-800 print:hidden flex items-center justify-between gap-2">
+      <div className="pt-3 border-t border-gray-200 dark:border-gray-800 print:hidden flex flex-wrap items-center justify-between gap-2">
         {/* Quick Action Icons */}
-        <div className="flex items-center gap-2">
-          <a
-            href={client.driveFolderUrl || '#'}
-            target={client.driveFolderUrl ? '_blank' : '_self'}
-            rel="noopener noreferrer"
-            onClick={handleDriveClick}
-            className={`p-2 rounded-xl transition-colors ${
-              client.driveFolderUrl
-                ? 'text-gray-400 hover:text-[#593BFE] hover:bg-purple-50 dark:hover:bg-[#593BFE]/20 border border-gray-200 dark:border-gray-800'
-                : 'text-gray-300 dark:text-gray-600 bg-gray-100 dark:bg-[#1A1A1A] cursor-not-allowed border border-gray-200 dark:border-gray-800'
-            }`}
-            title={client.driveFolderUrl ? 'فتح مجلد الدرايف' : 'لا يوجد رابط درايف'}
-          >
-            <Folder className="w-4 h-4" />
-          </a>
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          {safeDriveUrl && (
+            <a
+              href={safeDriveUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={handleDriveClick}
+              className="p-2 rounded-xl transition-colors text-gray-400 hover:text-[#593BFE] hover:bg-purple-50 dark:hover:bg-[#593BFE]/20 border border-gray-200 dark:border-gray-800"
+              title="فتح مجلد Google Drive"
+            >
+              <Folder className="w-4 h-4" />
+            </a>
+          )}
 
-          <a
-            href={client.clientNumber ? waOverdueLink : '#'}
-            target={client.clientNumber ? '_blank' : '_self'}
-            rel="noopener noreferrer"
-            onClick={handleWhatsAppClick}
-            className={`p-2 rounded-xl transition-colors relative ${
-              client.clientNumber
-                ? stats.delayedTasks > 0
-                  ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-50/80 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 border border-emerald-200 dark:border-emerald-800/60 shadow-2xs'
-                  : 'text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/20 border border-gray-200 dark:border-gray-800'
-                : 'text-gray-300 dark:text-gray-600 bg-gray-100 dark:bg-[#1A1A1A] cursor-not-allowed border border-gray-200 dark:border-gray-800'
-            }`}
-            title={
-              !client.clientNumber
-                ? 'لا يوجد رقم هاتف مسجل لهذا العميل'
-                : stats.delayedTasks > 0
-                ? `واتساب: إرسال تنبيه بـ (${stats.delayedTasks}) مهام متأخرة`
-                : 'واتساب: إرسال رسالة متابعة حالة المهام'
-            }
-          >
-            <MessageSquare className="w-4 h-4" />
-            {stats.delayedTasks > 0 && client.clientNumber && (
-              <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500"></span>
-              </span>
-            )}
-          </a>
+          {canSeeContactNumber && (
+            <a
+              href={client.clientNumber ? waOverdueLink : '#'}
+              target={client.clientNumber ? '_blank' : '_self'}
+              rel="noopener noreferrer"
+              onClick={handleWhatsAppClick}
+              className={`p-2 rounded-xl transition-colors relative ${
+                client.clientNumber
+                  ? stats.delayedTasks > 0
+                    ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-50/80 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 border border-emerald-200 dark:border-emerald-800/60 shadow-2xs'
+                    : 'text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/20 border border-gray-200 dark:border-gray-800'
+                  : 'text-gray-300 dark:text-gray-600 bg-gray-100 dark:bg-[#1A1A1A] cursor-not-allowed border border-gray-200 dark:border-gray-800'
+              }`}
+              title={
+                !client.clientNumber
+                  ? 'لا يوجد رقم هاتف مسجل لهذا العميل'
+                  : stats.delayedTasks > 0
+                  ? `واتساب: إرسال تنبيه بـ (${stats.delayedTasks}) مهام متأخرة`
+                  : 'واتساب: إرسال رسالة متابعة حالة المهام'
+              }
+            >
+              <MessageSquare className="w-4 h-4" />
+              {stats.delayedTasks > 0 && client.clientNumber && (
+                <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500"></span>
+                </span>
+              )}
+            </a>
+          )}
 
-          {/* Copy Client Portal Link Button */}
+          {/* Copy Client Portal Link Button (Admin & Account Manager only) */}
+          {canManagePortals && (
+            <button
+              type="button"
+              onClick={handleCopyPortalLink}
+              className="p-2 text-gray-400 hover:text-[#593BFE] hover:bg-purple-50 dark:hover:bg-[#593BFE]/20 border border-gray-200 dark:border-gray-800 rounded-xl transition-colors cursor-pointer group/portal"
+              title="نسخ رابط العميل (بوابة العميل للمشاركة)"
+            >
+              <LinkIcon className="w-4 h-4 text-slate-400 group-hover/portal:text-[#593BFE] transition-colors" />
+            </button>
+          )}
+
+          {/* Quick Credentials Button */}
           <button
             type="button"
-            onClick={handleCopyPortalLink}
-            className="p-2 text-gray-400 hover:text-[#593BFE] hover:bg-purple-50 dark:hover:bg-[#593BFE]/20 border border-gray-200 dark:border-gray-800 rounded-xl transition-colors cursor-pointer group/portal"
-            title="نسخ رابط العميل (بوابة العميل للمشاركة)"
+            onClick={handleOpenCredentialsClick}
+            className="p-2 text-gray-400 hover:text-[#593BFE] hover:bg-purple-50 dark:hover:bg-[#593BFE]/20 border border-gray-200 dark:border-gray-800 rounded-xl transition-colors cursor-pointer"
+            title="حسابات سلة والسوشيال والأكسيس"
+            aria-label="حسابات سلة والسوشيال والأكسيس"
           >
-            <LinkIcon className="w-4 h-4 text-slate-400 group-hover/portal:text-[#593BFE] transition-colors" />
+            <Key className="w-4 h-4" />
           </button>
 
           {onAddTask && (
@@ -566,7 +679,7 @@ ${taskListPreview}${moreTasksText}
         </div>
 
         {/* Archive / Delete Actions */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {onArchiveToggle && (
             <button
               type="button"
@@ -602,20 +715,40 @@ ${taskListPreview}${moreTasksText}
         </div>
       </div>
 
-      {/* Dedicated Clean Footer: Last Updated */}
-      {client.lastUpdated && (
-        <div className="border-t border-gray-100 dark:border-gray-800 pt-3 mt-1 flex items-center justify-between text-[11px] text-gray-500 dark:text-gray-400 font-mono">
-          <div className="flex items-center gap-1.5">
+      {/* Dedicated Clean Footer: View Details CTA + Last Updated */}
+      <div className="border-t border-gray-100 dark:border-gray-800 pt-3 mt-1 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={handleViewDetailsClick}
+          className="print:hidden inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#593BFE] hover:bg-[#492de0] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Eye className="w-3.5 h-3.5" />
+          <span>عرض التفاصيل</span>
+        </button>
+
+        {client.lastUpdated ? (
+          <div className="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 font-mono truncate">
             <Clock className="w-3.5 h-3.5 text-gray-400 dark:text-gray-500 shrink-0" />
-            <span className="text-gray-400 dark:text-gray-500">آخر تحديث:</span>
+            <span className="font-medium text-gray-600 dark:text-gray-300 truncate tabular-nums">
+              {new Date(client.lastUpdated).toLocaleDateString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+            </span>
           </div>
-          <span className="font-medium text-gray-600 dark:text-gray-300">
-            {new Date(client.lastUpdated).toLocaleDateString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
-          </span>
-        </div>
-      )}
+        ) : (
+          <span className="text-[11px] text-gray-400 dark:text-gray-500 font-mono tabular-nums">{client.code}</span>
+        )}
+      </div>
 
     </div>
+
+    {isCredentialsOpen && (
+      <ClientCredentialsModal
+        isOpen={isCredentialsOpen}
+        onClose={() => setIsCredentialsOpen(false)}
+        client={client}
+        onSave={async () => true}
+      />
+    )}
+    </>
   );
 });
 

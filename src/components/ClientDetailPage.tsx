@@ -1,7 +1,38 @@
 import { useAuth } from '../context/AuthContext';
+import { isAdminUser, resolveEffectiveRole } from '../utils/userStatusUtils';
+import {
+  isClientOnHold,
+  isTaskOnHold,
+  hasPendingHoldRequest,
+  getEffectiveHoldReason,
+  canDirectlyManageHold,
+  buildClientHoldUpdate,
+  buildClientResumeUpdate,
+  buildTaskHoldUpdate,
+  buildTaskResumeUpdate,
+  buildHoldRequest,
+} from '../utils/holdUtils';
+import { writeAuditLog } from '../utils/auditLog';
+import { HoldModal, HoldModalMode } from './HoldModal';
+import { TaskTemplateModal } from './TaskTemplateModal';
 import React, { useState } from 'react';
 import { toast } from 'react-hot-toast';
 import { usePortalLink } from '../context/PortalLinkContext';
+import { getClientDriveUrl } from '../utils/portalUtils';
+import {
+  NO_CONTACT_NUMBER_LABEL,
+  getClientContactNumber,
+  getClientContactWhatsAppHref,
+} from '../utils/clientContact';
+import {
+  NO_DEPT_TASKS_FOR_CLIENT_AR,
+  WAITING_APPROVAL_EMPTY_STATE_AR,
+  canViewClientContactNumber,
+  canViewClientInDepartmentScope,
+  filterTasksByDepartmentScope,
+  isDepartmentScopedUser,
+  isPendingOrUnassignedDepartmentUser,
+} from '../utils/departmentScope';
 import { PieChart, 
   Pie, 
   Cell, 
@@ -52,7 +83,12 @@ import { ArrowRight,
   Download,
   Printer,
   Sparkles,
-  RefreshCw
+  RefreshCw,
+  PauseCircle,
+  PlayCircle,
+  Layers,
+  Folder,
+  Phone
 } from 'lucide-react';
 import { VipBadge, VipBanner } from './VipBadge';
 
@@ -115,6 +151,7 @@ interface ClientDetailPageProps {
   onDeleteActivation?: (clientId: string, activationId: string) => Promise<boolean | void> | void;
   onDeleteClient: (clientId: string) => Promise<boolean | void>;
   onOpenAddTask: (clientId: string) => void;
+  onAddTask?: (clientId: string, newTask: TaskItem) => Promise<boolean | void>;
   onOpenEditClient: (client: Client) => void;
   onOpenAddActivation: (clientId: string, activation?: DailyActivation) => void;
   isReadingMode?: boolean;
@@ -152,13 +189,243 @@ export const ClientDetailPage: React.FC<ClientDetailPageProps> = ({
   onDeleteActivation,
   onDeleteClient,
   onOpenAddTask,
+  onAddTask,
   onOpenEditClient,
   onOpenAddActivation,
   isReadingMode = false,
   onToggleReadingMode,
 }) => {
-  const { user, profile } = useAuth();
-  const isAdmin = user?.email === 'ahmedgoda.manager@gmail.com' || profile?.role === 'admin';
+  const { user, profile, claimRole } = useAuth();
+  const effectiveRole = resolveEffectiveRole(claimRole, profile?.role).role;
+  const isAdmin = isAdminUser(user, profile, claimRole);
+  const hasFullClientAccess =
+    effectiveRole === 'admin' ||
+    effectiveRole === 'account_manager' ||
+    effectiveRole === 'department_head';
+  const canManagePortals =
+    effectiveRole === 'admin' || effectiveRole === 'account_manager';
+  const isDeptScoped = isDepartmentScopedUser(profile);
+  const canSeeContactNumber = canViewClientContactNumber(profile);
+  const isPendingDeptUser = isPendingOrUnassignedDepartmentUser(profile, [client]);
+  const canAccessThisClient = canViewClientInDepartmentScope(profile, client);
+  const canManageHoldDirect = canDirectlyManageHold(effectiveRole);
+  const clientHeld = isClientOnHold(client);
+  const safeDriveUrl = getClientDriveUrl(client);
+  const [holdModalState, setHoldModalState] = useState<{
+    isOpen: boolean;
+    mode: HoldModalMode;
+    targetType: 'client' | 'task';
+    task?: TaskItem;
+  }>({ isOpen: false, mode: 'place_hold', targetType: 'client' });
+  const [isTemplateModalOpen, setIsTemplateModalOpen] = useState(false);
+
+  const actorInfo = {
+    uid: user?.uid || 'unknown',
+    name: profile?.name || user?.displayName || user?.email || 'مستخدم',
+    email: user?.email || profile?.email || 'unknown',
+  };
+
+  const handleConfirmHoldAction = async (payload: {
+    reason: string;
+    startDate: string;
+    expectedResumeDate: string | null;
+  }) => {
+    if (holdModalState.targetType === 'client') {
+      if (holdModalState.mode === 'request_hold') {
+        const req = buildHoldRequest(payload, actorInfo);
+        await onUpdateClient({ id: client.id, holdRequest: req });
+        await writeAuditLog({
+          actorUid: actorInfo.uid,
+          actorEmail: actorInfo.email,
+          actorRole: effectiveRole,
+          action: 'hold_request',
+          clientId: client.id,
+          clientName: client.clientName,
+          field: `client_hold_request: ${payload.reason}`,
+        });
+        toast.success('تم إرسال طلب تعليق العميل لمدير الحساب والإدارة للاعتماد.');
+      } else {
+        const updates = buildClientHoldUpdate(payload, actorInfo);
+        await onUpdateClient({ id: client.id, ...updates });
+        await writeAuditLog({
+          actorUid: actorInfo.uid,
+          actorEmail: actorInfo.email,
+          actorRole: effectiveRole,
+          action: 'hold_start',
+          clientId: client.id,
+          clientName: client.clientName,
+          field: `client_hold: ${payload.reason}`,
+        });
+        toast.success('تم تفعيل حالة التعليق (Hold) للعميل وإيقاف عدّاد SLA.');
+      }
+    } else if (holdModalState.task && onUpdateTask) {
+      const targetTask = holdModalState.task;
+      if (holdModalState.mode === 'request_hold') {
+        const req = buildHoldRequest(payload, actorInfo);
+        await onUpdateTask(client.id, { id: targetTask.id, holdRequest: req });
+        await writeAuditLog({
+          actorUid: actorInfo.uid,
+          actorEmail: actorInfo.email,
+          actorRole: effectiveRole,
+          action: 'hold_request',
+          clientId: client.id,
+          clientName: client.clientName,
+          field: `task:${targetTask.id} | ${targetTask.title} | ${payload.reason}`,
+        });
+        toast.success('تم إرسال طلب تعليق المهمة للاعتماد.');
+      } else {
+        const updates = buildTaskHoldUpdate(targetTask.id, payload, actorInfo);
+        await onUpdateTask(client.id, updates);
+        await writeAuditLog({
+          actorUid: actorInfo.uid,
+          actorEmail: actorInfo.email,
+          actorRole: effectiveRole,
+          action: 'hold_start',
+          clientId: client.id,
+          clientName: client.clientName,
+          field: `task:${targetTask.id} | ${targetTask.title} | ${payload.reason}`,
+        });
+        toast.success(`تم تعليق المهمة "${targetTask.title}" وإيقاف عدّاد SLA لها.`);
+      }
+    }
+  };
+
+  const handleConfirmResumeAction = async () => {
+    if (holdModalState.targetType === 'client') {
+      const updates = buildClientResumeUpdate(client);
+      await onUpdateClient({ id: client.id, ...updates });
+      await writeAuditLog({
+        actorUid: actorInfo.uid,
+        actorEmail: actorInfo.email,
+        actorRole: effectiveRole,
+        action: 'hold_resume',
+        clientId: client.id,
+        clientName: client.clientName,
+        field: 'client_resume',
+      });
+      toast.success('تم استئناف العميل وإعادة تشغيل عدّاد SLA.');
+    } else if (holdModalState.task && onUpdateTask) {
+      const targetTask = holdModalState.task;
+      const updates = buildTaskResumeUpdate(targetTask);
+      await onUpdateTask(client.id, updates);
+      await writeAuditLog({
+        actorUid: actorInfo.uid,
+        actorEmail: actorInfo.email,
+        actorRole: effectiveRole,
+        action: 'hold_resume',
+        clientId: client.id,
+        clientName: client.clientName,
+        field: `task:${targetTask.id} | ${targetTask.title}`,
+      });
+      toast.success(`تم استئناف المهمة "${targetTask.title}".`);
+    }
+  };
+
+  const handleReviewClientHoldRequest = async (approve: boolean) => {
+    if (!canManageHoldDirect || !client.holdRequest) return;
+    if (approve) {
+      const updates = buildClientHoldUpdate(
+        {
+          reason: client.holdRequest.reason,
+          startDate: getTodayStr(),
+          expectedResumeDate: client.holdRequest.expectedResumeDate || null,
+        },
+        actorInfo
+      );
+      await onUpdateClient({ id: client.id, ...updates });
+      await writeAuditLog({
+        actorUid: actorInfo.uid,
+        actorEmail: actorInfo.email,
+        actorRole: effectiveRole,
+        action: 'hold_approve',
+        clientId: client.id,
+        clientName: client.clientName,
+        field: `approved_client_hold: ${client.holdRequest.reason}`,
+      });
+      toast.success('تم اعتماد طلب التعليق وتفعيل حالة Hold للعميل.');
+    } else {
+      await onUpdateClient({
+        id: client.id,
+        holdRequest: {
+          ...client.holdRequest,
+          status: 'rejected',
+          reviewedAt: new Date().toISOString(),
+          reviewedBy: actorInfo.name,
+        },
+      });
+      await writeAuditLog({
+        actorUid: actorInfo.uid,
+        actorEmail: actorInfo.email,
+        actorRole: effectiveRole,
+        action: 'hold_reject',
+        clientId: client.id,
+        clientName: client.clientName,
+        field: `rejected_client_hold: ${client.holdRequest.reason}`,
+      });
+      toast.success('تم رفض طلب التعليق.');
+    }
+  };
+
+  const handleReviewTaskHoldRequest = async (task: TaskItem, approve: boolean) => {
+    if (!canManageHoldDirect || !task.holdRequest || !onUpdateTask) return;
+    if (approve) {
+      const updates = buildTaskHoldUpdate(
+        task.id,
+        {
+          reason: task.holdRequest.reason,
+          startDate: getTodayStr(),
+          expectedResumeDate: task.holdRequest.expectedResumeDate || null,
+        },
+        actorInfo
+      );
+      await onUpdateTask(client.id, updates);
+      await writeAuditLog({
+        actorUid: actorInfo.uid,
+        actorEmail: actorInfo.email,
+        actorRole: effectiveRole,
+        action: 'hold_approve',
+        clientId: client.id,
+        clientName: client.clientName,
+        field: `approved_task_hold:${task.id} | ${task.title}`,
+      });
+      toast.success(`تم اعتماد تعليق المهمة "${task.title}".`);
+    } else {
+      await onUpdateTask(client.id, {
+        id: task.id,
+        holdRequest: {
+          ...task.holdRequest,
+          status: 'rejected',
+          reviewedAt: new Date().toISOString(),
+          reviewedBy: actorInfo.name,
+        },
+      });
+      await writeAuditLog({
+        actorUid: actorInfo.uid,
+        actorEmail: actorInfo.email,
+        actorRole: effectiveRole,
+        action: 'hold_reject',
+        clientId: client.id,
+        clientName: client.clientName,
+        field: `rejected_task_hold:${task.id} | ${task.title}`,
+      });
+      toast.success('تم رفض طلب تعليق المهمة.');
+    }
+  };
+
+  const handleApplyTaskTemplate = async (generatedTasks: TaskItem[], templateNameAr: string) => {
+    if (onAddTask) {
+      for (const task of generatedTasks) {
+        await onAddTask(client.id, task);
+      }
+    } else {
+      await onUpdateClient({
+        id: client.id,
+        tasks: [...(client.tasks || []), ...generatedTasks],
+      });
+    }
+    toast.success(`تمت إضافة ${generatedTasks.length} مهام من "${templateNameAr}" بنجاح.`);
+  };
+
   const [activeSubTab, setActiveSubTab] = useState<'tasks' | 'activations' | 'timeline' | 'activities' | 'notes' | 'credentials'>('tasks');
   const [selectedCategory, setSelectedCategory] = useState<TaskCategory | 'all'>('all');
   const [taskStatusFilter, setTaskStatusFilter] = useState<'all' | 'in_progress' | 'completed' | 'delayed'>('all');
@@ -223,10 +490,9 @@ export const ClientDetailPage: React.FC<ClientDetailPageProps> = ({
 ${client.companyName ? `• الشركة: ${client.companyName}\n` : ''}• نوع العقد: ${client.contract}
 • حالة العقد: ${client.caseStatus}
 • مدة العقد: ${client.durationMonths} ${client.durationMonths === 1 ? 'شهر' : 'أشهر'}
-• رقم الهاتف: ${client.clientNumber}
-${client.groupName ? `• اسم الجروب: ${client.groupName}\n` : ''}${client.contractDate ? `• تاريخ التعاقد: ${formatDateArabic(client.contractDate)}\n` : ''}• تاريخ بداية العمل: ${formatDateArabic(client.startDate)}
+${canSeeContactNumber && client.clientNumber ? `• رقم الهاتف: ${client.clientNumber}\n` : ''}${client.groupName ? `• اسم الجروب: ${client.groupName}\n` : ''}${client.contractDate ? `• تاريخ التعاقد: ${formatDateArabic(client.contractDate)}\n` : ''}• تاريخ بداية العمل: ${formatDateArabic(client.startDate)}
 • تاريخ النهاية: ${formatDateArabic(client.endDate)}
-${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n` : ''}${client.notes ? `• ملاحظات: ${client.notes}\n` : ''}`.trim();
+${safeDriveUrl ? `• رابط مجلد Google Drive: ${safeDriveUrl}\n` : ''}${client.notes ? `• ملاحظات: ${client.notes}\n` : ''}`.trim();
 
     try {
       if (navigator.clipboard && window.isSecureContext) {
@@ -344,8 +610,11 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
     CheckSquare: <CheckSquare className="w-4 h-4" />
   };
 
-  // Filter and sort tasks by order and status
-  const clientTasks = client.tasks || [];
+  // Filter and sort tasks by department scope, order, and status
+  const clientTasks = React.useMemo(
+    () => filterTasksByDepartmentScope(client.tasks || [], profile, client),
+    [client, profile]
+  );
 
   const taskCounts = React.useMemo(() => {
     let completed = 0;
@@ -356,14 +625,14 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
         completed++;
       } else {
         inProgress++;
-        if (hasValidDueDate(t) && getDaysDifference(t.dueDate, progressRefDate) < 0) {
+        if (!isTaskOnHold(t, client) && hasValidDueDate(t) && getDaysDifference(t.dueDate, progressRefDate) < 0) {
           delayed++;
         }
       }
     }
     return { all: clientTasks.length, inProgress, completed, delayed };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clientTasks, client.caseStatus, client.holdStartDate]);
+  }, [clientTasks, client.caseStatus, client.isOnHold, client.holdStartDate]);
 
   const filteredTasks = clientTasks
     .filter(t => {
@@ -390,7 +659,7 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
     setConfirmModalConfig({
       isOpen: true,
       title: 'إنهاء / إغلاق حساب العميل',
-      message: 'هل أنت متأكد من تغيير حالة العميل إلى "مفقود/منتهي"؟',
+      message: `هل أنت متأكد من تغيير حالة العميل "${client.clientName}" إلى "مفقود/منتهي"؟ سيتم نقله إلى الأرشيف وإيقاف متابعته النشطة.`,
       confirmText: 'إغلاق الحساب',
       variant: 'warning',
       onConfirm: () => {
@@ -482,10 +751,12 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
 
   // Delete task
   const handleDeleteTask = (taskId: string) => {
+    const task = (client.tasks || []).find(t => t.id === taskId);
+    const taskLabel = task?.title ? `"${task.title}"` : 'هذه المهمة';
     setConfirmModalConfig({
       isOpen: true,
       title: 'حذف المهمة',
-      message: 'هل أنت متأكد من حذف هذه المهمة من رحلة العميل؟',
+      message: `هل أنت متأكد من حذف المهمة ${taskLabel} من رحلة العميل "${client.clientName}" نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`,
       confirmText: 'حذف المهمة',
       variant: 'danger',
       onConfirm: () => {
@@ -534,15 +805,21 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
   };
 
   const handleDeleteClient = () => {
+    if (!isAdmin) {
+      toast.error('حذف العميل متاح لمدير النظام (Admin) فقط.');
+      return;
+    }
     setConfirmModalConfig({
       isOpen: true,
-      title: 'حذف العميل نهائياً',
-      message: 'هل أنت متأكد من حذف هذا العميل وجميع البيانات الخاصة به؟ لا يمكن التراجع عن هذه الخطوة.',
-      confirmText: 'حذف العميل',
+      title: 'حذف العميل (نقل إلى سلة المحذوفات)',
+      message: `سيتم نقل العميل "${client.clientName}" إلى سلة المحذوفات (حذف ناعم) وإخفاؤه من جميع القوائم والتقارير. يمكن لمدير النظام استعادته لاحقاً من صفحة الأرشيف.`,
+      confirmText: 'نقل إلى سلة المحذوفات',
       variant: 'danger',
       onConfirm: async () => {
-        onBack();
-        await onDeleteClient(client.id);
+        const ok = await onDeleteClient(client.id);
+        if (ok !== false) {
+          onBack();
+        }
       }
     });
   };
@@ -561,7 +838,7 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
       .replace(/'/g, '&#39;');
     const printWindow = window.open('', '_blank');
     if (!printWindow) {
-      alert('الرجاء السماح بالنوافذ المنبثقة (Pop-ups) لطباعة التقرير');
+      toast.error('الرجاء السماح بالنوافذ المنبثقة (Pop-ups) لطباعة التقرير');
       return;
     }
 
@@ -755,6 +1032,36 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
     printWindow.document.close();
   };
 
+  if (isPendingDeptUser || !canAccessThisClient) {
+    return (
+      <div className="max-w-2xl mx-auto py-16 px-4 text-center" dir="rtl">
+        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-8 shadow-sm space-y-3">
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/10 text-amber-600 flex items-center justify-center mx-auto">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h2 className="text-lg font-black text-[var(--text)]">
+            {isPendingDeptUser
+              ? WAITING_APPROVAL_EMPTY_STATE_AR
+              : 'هذا العميل خارج نطاق صلاحية قسمك'}
+          </h2>
+          <p className="text-xs text-[var(--text-muted)]">
+            {isPendingDeptUser
+              ? 'ستظهر تفاصيل العملاء المخصّصين لك فور اعتماد المدير لصلاحية قسمك.'
+              : 'لا يمكنك عرض تفاصيل أو مهام هذا العميل لأنه غير مخصّص لك في صلاحيات الأقسام.'}
+          </p>
+          <button
+            type="button"
+            onClick={onBack}
+            className="mt-2 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+          >
+            <ArrowRight className="w-3.5 h-3.5" />
+            العودة للرئيسية
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 pb-12 print:space-y-4 print:pb-0">
       
@@ -798,12 +1105,12 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
       )}
 
       {/* Top Breadcrumb & Navigation */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 print:hidden">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 print:hidden">
         <button
           onClick={onBack}
-          className="flex items-center gap-2 text-xs font-bold text-[var(--text)] hover:text-indigo-600 dark:hover:text-indigo-400 bg-[var(--surface)] hover:bg-slate-50 dark:hover:bg-slate-800 px-3.5 py-2 rounded-xl border border-[var(--border)] transition-all shadow-xs"
+          className="inline-flex items-center justify-center sm:justify-start gap-2 min-h-[40px] text-xs font-bold text-[var(--text)] hover:text-indigo-600 dark:hover:text-indigo-400 bg-[var(--surface)] hover:bg-slate-50 dark:hover:bg-slate-800 px-3.5 py-2 rounded-xl border border-[var(--border)] transition-all shadow-xs w-full sm:w-auto"
         >
-          <ArrowRight className="w-4 h-4" />
+          <ArrowRight className="w-4 h-4 shrink-0" />
           <span>العودة إلى قائمة العملاء</span>
         </button>
 
@@ -818,7 +1125,7 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
             <span>طباعة التقرير</span>
           </button>
 
-          {!isReadingMode && !isExpired && (
+          {!isReadingMode && hasFullClientAccess && !isExpired && (
             <button
               onClick={handleMarkLost}
               className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/80 border border-rose-200 dark:border-rose-800 px-3 py-2 rounded-xl transition-all"
@@ -826,7 +1133,7 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
               إنهاء / مفقود
             </button>
           )}
-          {!isReadingMode && isExpired && (
+          {!isReadingMode && hasFullClientAccess && isExpired && (
             <button
               onClick={handleRenew}
               className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/80 border border-emerald-200 dark:border-emerald-800 px-3 py-2 rounded-xl transition-all"
@@ -848,29 +1155,33 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
             <span>{copied ? 'تم النسخ!' : 'نسخ بيانات العميل'}</span>
           </button>
 
-          {/* Copy Client Portal Link Button */}
-          <button
-            onClick={handleCopyPortalLink}
-            className={`flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-xl transition-all border cursor-pointer ${
-              copiedPortalLink
-                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
-                : 'bg-[#593BFE]/10 hover:bg-[#593BFE]/20 text-[#593BFE] dark:text-purple-300 border-[#593BFE]/30'
-            }`}
-            title="نسخ رابط بوابة العميل للمشاركة المباشرة"
-          >
-            {copiedPortalLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <LinkIcon className="w-3.5 h-3.5 text-[#593BFE]" />}
-            <span>{copiedPortalLink ? 'تم نسخ الرابط!' : 'نسخ رابط العميل'}</span>
-          </button>
+          {/* Copy Client Portal Link Button (Admin & Account Manager only) */}
+          {canManagePortals && (
+            <button
+              onClick={handleCopyPortalLink}
+              className={`flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-xl transition-all border cursor-pointer ${
+                copiedPortalLink
+                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                  : 'bg-[#593BFE]/10 hover:bg-[#593BFE]/20 text-[#593BFE] dark:text-purple-300 border-[#593BFE]/30'
+              }`}
+              title="نسخ رابط بوابة العميل للمشاركة المباشرة"
+            >
+              {copiedPortalLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <LinkIcon className="w-3.5 h-3.5 text-[#593BFE]" />}
+              <span>{copiedPortalLink ? 'تم نسخ الرابط!' : 'نسخ رابط العميل'}</span>
+            </button>
+          )}
 
           {!isReadingMode && (
             <>
-              <button
-                onClick={() => onOpenEditClient(client)}
-                className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text)] bg-[var(--surface)] hover:bg-slate-50 dark:hover:bg-slate-800 border border-[var(--border)] px-3 py-2 rounded-xl transition-all"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                تعديل
-              </button>
+              {hasFullClientAccess && (
+                <button
+                  onClick={() => onOpenEditClient(client)}
+                  className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text)] bg-[var(--surface)] hover:bg-slate-50 dark:hover:bg-slate-800 border border-[var(--border)] px-3 py-2 rounded-xl transition-all"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  تعديل
+                </button>
+              )}
 
               {isAdmin && (<button
                 onClick={handleDeleteClient}
@@ -879,6 +1190,56 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
                 <Trash2 className="w-3.5 h-3.5" />
                 حذف العميل
               </button>)}
+
+              <button
+                type="button"
+                onClick={() =>
+                  setHoldModalState({
+                    isOpen: true,
+                    mode: clientHeld
+                      ? 'resume_hold'
+                      : canManageHoldDirect
+                        ? 'place_hold'
+                        : 'request_hold',
+                    targetType: 'client',
+                  })
+                }
+                disabled={clientHeld && !canManageHoldDirect}
+                className={`flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-xl border transition-all cursor-pointer disabled:opacity-50 ${
+                  clientHeld
+                    ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 border-emerald-300 dark:border-emerald-700'
+                    : 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 border-amber-300 dark:border-amber-700'
+                }`}
+                title={
+                  clientHeld
+                    ? 'استئناف العميل من حالة التعليق'
+                    : canManageHoldDirect
+                      ? 'وضع العميل في حالة تعليق رسمي (Hold)'
+                      : 'طلب تعليق العميل (يُرفع لمدير الحساب والإدارة)'
+                }
+              >
+                {clientHeld ? (
+                  <>
+                    <PlayCircle className="w-4 h-4" />
+                    <span>استئناف من التعليق</span>
+                  </>
+                ) : (
+                  <>
+                    <PauseCircle className="w-4 h-4" />
+                    <span>{canManageHoldDirect ? 'تعليق (Hold)' : 'طلب تعليق'}</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsTemplateModalOpen(true)}
+                className="flex items-center gap-1.5 text-xs font-bold text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/60 hover:bg-violet-100 dark:hover:bg-violet-900/80 border border-violet-200 dark:border-violet-800 px-3 py-2 rounded-xl transition-all cursor-pointer"
+                title="معاينة وتطبيق قالب مهام قياسي للباقة"
+              >
+                <Layers className="w-4 h-4" />
+                <span>تطبيق قالب مهام</span>
+              </button>
 
               <button
                 onClick={() => onOpenAddActivation(client.id)}
@@ -900,12 +1261,80 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
         </div>
       </div>
 
+      {/* Formal Client Hold Status Banner (SLA Paused) */}
+      {clientHeld && (
+        <div className="bg-amber-50/90 dark:bg-amber-950/35 border-2 border-amber-400/70 dark:border-amber-700 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+          <div className="flex items-start gap-3">
+            <PauseCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="text-xs space-y-1">
+              <div className="font-black text-amber-950 dark:text-amber-100 flex flex-wrap items-center gap-2">
+                <span>الحساب في حالة تعليق رسمي (معلق / Hold) — عدّاد SLA والتصعيد متوقف</span>
+              </div>
+              <div className="text-amber-900/90 dark:text-amber-200/90">
+                <strong>السبب:</strong> {getEffectiveHoldReason(null, client)}
+                {client.holdStartDate && <span className="mr-3 tabular-nums">• منذ: {client.holdStartDate}</span>}
+                {client.holdExpectedResumeDate && (
+                  <span className="mr-3 tabular-nums">• الاستئناف المتوقع: {client.holdExpectedResumeDate}</span>
+                )}
+              </div>
+            </div>
+          </div>
+          {canManageHoldDirect && !isReadingMode && (
+            <button
+              type="button"
+              onClick={() =>
+                setHoldModalState({ isOpen: true, mode: 'resume_hold', targetType: 'client' })
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white shrink-0 cursor-pointer"
+            >
+              <PlayCircle className="w-4 h-4" />
+              استئناف العمل
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Pending Employee Client Hold Request Banner (Admin & AM Approval) */}
+      {!clientHeld && hasPendingHoldRequest(client) && client.holdRequest && (
+        <div className="bg-sky-50/90 dark:bg-sky-950/35 border border-sky-300 dark:border-sky-800 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+          <div className="text-xs space-y-1">
+            <div className="font-black text-sky-950 dark:text-sky-100">
+              طلب تعليق (Hold) قيد المراجعة — مقدّم من {client.holdRequest.requestedBy}
+            </div>
+            <div className="text-sky-900/90 dark:text-sky-200/90">
+              <strong>السبب:</strong> {client.holdRequest.reason}
+              {client.holdRequest.expectedResumeDate && (
+                <span className="mr-3 tabular-nums">• الاستئناف المتوقع: {client.holdRequest.expectedResumeDate}</span>
+              )}
+            </div>
+          </div>
+          {canManageHoldDirect && !isReadingMode && (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleReviewClientHoldRequest(true)}
+                className="px-3 py-1.5 rounded-xl text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+              >
+                اعتماد التعليق
+              </button>
+              <button
+                type="button"
+                onClick={() => handleReviewClientHoldRequest(false)}
+                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-600/10 hover:bg-rose-600/20 text-rose-700 dark:text-rose-300 border border-rose-500/30 cursor-pointer"
+              >
+                رفض الطلب
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* VIP Animated Banner */}
       {client.isVip && (
         <div className="print:hidden">
           <VipBanner 
             clientName={client.clientName} 
-            onToggleVip={isReadingMode ? undefined : () => onUpdateClient({ id: client.id, isVip: false })}
+            onToggleVip={isReadingMode || !hasFullClientAccess ? undefined : () => onUpdateClient({ id: client.id, isVip: false })}
           />
         </div>
       )}
@@ -931,28 +1360,32 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
               : 'bg-gradient-to-r from-indigo-500 via-purple-500 to-blue-500'
         }`} />
 
-        <div className="p-6 relative z-20">
-          <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-6">
+        <div className="p-4 sm:p-6 relative z-20">
+          <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-5 sm:gap-6">
             
             {/* Main Information */}
-            <div className="space-y-4 w-full">
+            <div className="space-y-4 w-full min-w-0">
               <div className="flex items-center gap-2.5 flex-wrap">
 
-                <button
-                  onClick={() => onUpdateClient({ id: client.id, isVip: !client.isVip })}
-                  disabled={isReadingMode}
-                  title={client.isVip ? 'إلغاء شارة VIP' : 'تمبيز كـ عميل VIP'}
-                  className="transition-transform active:scale-95 cursor-pointer flex items-center h-[26px]"
-                >
-                  {client.isVip ? (
-                    <VipBadge size="md" showText={true} className="!py-0 h-[26px]" />
-                  ) : (
-                    <span className="h-[26px] px-2.5 rounded-full text-xs font-bold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 flex items-center gap-1 transition-colors">
-                      <Crown className="w-3.5 h-3.5 text-amber-500" />
-                      تمييز VIP
-                    </span>
-                  )}
-                </button>
+                {hasFullClientAccess ? (
+                  <button
+                    onClick={() => onUpdateClient({ id: client.id, isVip: !client.isVip })}
+                    disabled={isReadingMode}
+                    title={client.isVip ? 'إلغاء شارة VIP' : 'تمييز كـ عميل VIP'}
+                    className="transition-transform active:scale-95 cursor-pointer flex items-center h-[26px]"
+                  >
+                    {client.isVip ? (
+                      <VipBadge size="md" showText={true} className="!py-0 h-[26px]" />
+                    ) : (
+                      <span className="h-[26px] px-2.5 rounded-full text-xs font-bold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 flex items-center gap-1 transition-colors">
+                        <Crown className="w-3.5 h-3.5 text-amber-500" />
+                        تمييز VIP
+                      </span>
+                    )}
+                  </button>
+                ) : client.isVip ? (
+                  <VipBadge size="md" showText={true} className="!py-0 h-[26px]" />
+                ) : null}
                 <span className="h-[26px] px-3 bg-slate-900 dark:bg-slate-800 text-white rounded-lg text-xs font-bold font-mono border border-transparent dark:border-slate-700 flex items-center">
                   كود العميل: {client.code}
                 </span>
@@ -1002,11 +1435,11 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
               </div>
 
 
-              <div>
-                <div className="flex flex-col items-start gap-2">
-                  <div className="flex items-center gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-col items-start gap-2 min-w-0">
+                  <div className="flex items-center gap-3 min-w-0 max-w-full">
                     <ClientLogo client={client} onUpdateClient={onUpdateClient} isReadingMode={isReadingMode} />
-                    <h1 className="text-3xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight">
+                    <h1 className="text-xl sm:text-3xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight break-words min-w-0">
                       {client.clientName}
                     </h1>
                   </div>
@@ -1022,10 +1455,63 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
                 </div>
                 {client.groupName && (
                   <div className="flex items-center gap-1.5 mt-2 text-[var(--text-muted)]">
-                    <Users className="w-4 h-4 opacity-70" />
-                    <p className="text-sm font-medium">
+                    <Users className="w-4 h-4 opacity-70 shrink-0" />
+                    <p className="text-sm font-medium break-words">
                       اسم الجروب: {client.groupName}
                     </p>
+                  </div>
+                )}
+                {canSeeContactNumber && (() => {
+                  const contactNumber = getClientContactNumber(client);
+                  const contactWaHref = getClientContactWhatsAppHref(
+                    client,
+                    `مرحباً ${client.clientName}، متابعة بخصوص رحلة العمل والتاسكات`
+                  );
+                  return (
+                    <div className="flex flex-wrap items-center gap-2 mt-2 text-sm text-[var(--text-muted)]">
+                      <Phone className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      {contactNumber ? (
+                        <>
+                          <span className="font-semibold">رقم التواصل:</span>
+                          <span
+                            dir="ltr"
+                            className="font-mono font-bold text-[var(--text)] select-all"
+                          >
+                            {contactNumber}
+                          </span>
+                          {contactWaHref && (
+                            <a
+                              href={contactWaHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors print:hidden"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                              <span>واتساب</span>
+                            </a>
+                          )}
+                        </>
+                      ) : (
+                        <span className="text-xs text-[var(--text-muted)]">
+                          {NO_CONTACT_NUMBER_LABEL}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+                {safeDriveUrl && (
+                  <div className="mt-3 print:hidden">
+                    <a
+                      href={safeDriveUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="client-drive-link"
+                      className="inline-flex items-center gap-2 min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/70 transition-colors shadow-2xs"
+                    >
+                      <Folder className="w-4 h-4 shrink-0" />
+                      <span>فتح مجلد Google Drive للعميل</span>
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                    </a>
                   </div>
                 )}
               </div>
@@ -1437,75 +1923,75 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
       </div>
 
       {/* Main Section Selector Tabs */}
-      <div className="flex items-center gap-2 bg-slate-200/70 dark:bg-slate-800/80 p-1.5 rounded-2xl flex-wrap sm:flex-nowrap print:hidden">
+      <div className="flex items-center gap-1.5 sm:gap-2 bg-slate-200/70 dark:bg-slate-800/80 p-1.5 rounded-2xl overflow-x-auto sm:overflow-visible flex-nowrap sm:flex-wrap lg:flex-nowrap max-w-full print:hidden">
         <button
           onClick={() => setActiveSubTab('tasks')}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 min-w-[140px] ${
+          className={`sm:flex-1 shrink-0 min-h-[40px] py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
             activeSubTab === 'tasks'
               ? 'bg-[var(--surface)] text-[var(--text)] shadow-xs'
               : 'text-[var(--text-muted)] hover:text-slate-900 dark:hover:text-slate-100'
           }`}
         >
-          <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+          <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
           <span>جدول مراحل وتاسكات العقد ({client.tasks.length})</span>
         </button>
 
         <button
           onClick={() => setActiveSubTab('activations')}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 min-w-[140px] ${
+          className={`sm:flex-1 shrink-0 min-h-[40px] py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
             activeSubTab === 'activations'
               ? 'bg-indigo-600 text-white shadow-xs'
               : 'text-[var(--text-muted)] hover:text-slate-900 dark:hover:text-slate-100'
           }`}
         >
-          <CalendarCheck className="w-4 h-4" />
+          <CalendarCheck className="w-4 h-4 shrink-0" />
           <span>سجل التفعيل اليومي ({client.dailyActivations?.length || 0})</span>
         </button>
 
         <button
           onClick={() => setActiveSubTab('timeline')}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 min-w-[140px] ${
+          className={`sm:flex-1 shrink-0 min-h-[40px] py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
             activeSubTab === 'timeline'
               ? 'bg-purple-600 text-white shadow-xs'
               : 'text-[var(--text-muted)] hover:text-slate-900 dark:hover:text-slate-100'
           }`}
         >
-          <History className="w-4 h-4 text-purple-300" />
+          <History className="w-4 h-4 text-purple-300 shrink-0" />
           <span>الجدول الزمني (Timeline)</span>
         </button>
 
         <button
           onClick={() => setActiveSubTab('activities')}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 min-w-[140px] ${
+          className={`sm:flex-1 shrink-0 min-h-[40px] py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
             activeSubTab === 'activities'
               ? 'bg-emerald-600 text-white shadow-xs'
               : 'text-[var(--text-muted)] hover:text-slate-900 dark:hover:text-slate-100'
           }`}
         >
-          <Info className="w-4 h-4 text-emerald-300" />
+          <Info className="w-4 h-4 text-emerald-300 shrink-0" />
           <span>سجل النشاطات (Activity Log)</span>
         </button>
         <button
           onClick={() => setActiveSubTab('notes')}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 min-w-[140px] ${
+          className={`sm:flex-1 shrink-0 min-h-[40px] py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
             activeSubTab === 'notes'
               ? 'bg-amber-600 text-white shadow-xs'
               : 'text-[var(--text-muted)] hover:text-slate-900 dark:hover:text-slate-100'
           }`}
         >
-          <StickyNote className="w-4 h-4 text-amber-200" />
+          <StickyNote className="w-4 h-4 text-amber-200 shrink-0" />
           <span>مذكرات العميل</span>
         </button>
 
         <button
           onClick={() => setActiveSubTab('credentials')}
-          className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 min-w-[140px] ${
+          className={`sm:flex-1 shrink-0 min-h-[40px] py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
             activeSubTab === 'credentials'
               ? 'bg-sky-600 text-white shadow-xs'
               : 'text-[var(--text-muted)] hover:text-slate-900 dark:hover:text-slate-100'
           }`}
         >
-          <Key className="w-4 h-4 text-sky-300" />
+          <Key className="w-4 h-4 text-sky-300 shrink-0" />
           <span>الحسابات والباسوردات</span>
         </button>
       </div>
@@ -1770,6 +2256,14 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
                 <h3 className="text-xs font-bold text-emerald-600 dark:text-emerald-400">لا توجد أي مهام متأخرة!</h3>
                 <p className="text-[11px] text-[var(--text-muted)] mt-1">سير العمل متوافق مع الجدول الزمني</p>
               </>
+            ) : isDeptScoped && clientTasks.length === 0 ? (
+              <>
+                <Activity className="w-8 h-8 text-slate-400 dark:text-slate-600 mx-auto mb-2" />
+                <h3 className="text-xs font-bold text-[var(--text)]">{NO_DEPT_TASKS_FOR_CLIENT_AR}</h3>
+                <p className="text-[11px] text-[var(--text-muted)] mt-1">
+                  تظهر هنا فقط المهام التابعة لقسمك المعتمد لهذا العميل.
+                </p>
+              </>
             ) : (
               <>
                 <Activity className="w-8 h-8 text-slate-400 dark:text-slate-600 mx-auto mb-2" />
@@ -1921,17 +2415,63 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
                             </span>
                           ) : null}
 
-                          {/* Day Counter & Status Badge */}
-                          <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
-                            task.completed ? 'bg-emerald-100/50 border-emerald-200 text-emerald-700 dark:bg-emerald-900/30 dark:border-emerald-800 dark:text-emerald-300' : timeStatus.badgeClass
-                          }`}>
-                            {task.completed ? 'مكتملة' : timeStatus.label}
-                          </span>
+                          {/* Day Counter & Status Badge (Formal Hold overrides overdue badge) */}
+                          {!task.completed && isTaskOnHold(task, client) ? (
+                            <span
+                              className="inline-flex items-center gap-1 text-[11px] font-black px-2.5 py-0.5 rounded-full border bg-amber-500/15 border-amber-500/35 text-amber-800 dark:text-amber-300"
+                              title={getEffectiveHoldReason(task, client)}
+                            >
+                              <PauseCircle className="w-3 h-3" />
+                              معلق (SLA متوقف)
+                            </span>
+                          ) : (
+                            <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                              task.completed ? 'bg-emerald-100/50 border-emerald-200 text-emerald-700 dark:bg-emerald-900/30 dark:border-emerald-800 dark:text-emerald-300' : timeStatus.badgeClass
+                            }`}>
+                              {task.completed ? 'مكتملة' : timeStatus.label}
+                            </span>
+                          )}
                         </div>
 
                         <h3 className={`text-sm font-bold ${task.completed ? 'line-through text-[var(--text-muted)]' : 'text-slate-900 dark:text-slate-100'}`}>
                           {displayTitle}
                         </h3>
+
+                        {/* Task Hold Reason / Pending Hold Request */}
+                        {!task.completed && isTaskOnHold(task, client) && (
+                          <div className="mt-1 text-[11px] text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1 inline-flex items-center gap-1.5">
+                            <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>سبب التعليق: <strong>{getEffectiveHoldReason(task, client)}</strong></span>
+                            {task.holdExpectedResumeDate && (
+                              <span className="tabular-nums opacity-85">• استئناف متوقع: {task.holdExpectedResumeDate}</span>
+                            )}
+                          </div>
+                        )}
+                        {!task.completed && !isTaskOnHold(task, client) && hasPendingHoldRequest(task) && task.holdRequest && (
+                          <div className="mt-1.5 text-[11px] text-sky-900 dark:text-sky-200 bg-sky-500/10 border border-sky-500/25 rounded-lg px-2.5 py-1.5 flex flex-wrap items-center gap-2">
+                            <span>
+                              <strong>طلب تعليق ({task.holdRequest.requestedBy}):</strong> {task.holdRequest.reason}
+                            </span>
+                            {canManageHoldDirect && !isReadingMode && (
+                              <span className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleReviewTaskHoldRequest(task, true)}
+                                  className="px-2 py-0.5 rounded-md bg-emerald-600 text-white font-bold text-[10px] cursor-pointer"
+                                >
+                                  اعتماد
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleReviewTaskHoldRequest(task, false)}
+                                  className="px-2 py-0.5 rounded-md bg-rose-600/15 text-rose-700 dark:text-rose-300 font-bold text-[10px] cursor-pointer"
+                                >
+                                  رفض
+                                </button>
+                              </span>
+                            )}
+                          </div>
+                        )}
 
                         {/* Task Notes */}
                         {editingTaskId === task.id ? (
@@ -2032,6 +2572,43 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
 
                       {!isReadingMode && (
                         <div className="flex items-center gap-1 print:hidden">
+                          {!task.completed && onUpdateTask && (
+                            <button
+                              type="button"
+                              disabled={task.isOnHold && !canManageHoldDirect}
+                              onClick={() =>
+                                setHoldModalState({
+                                  isOpen: true,
+                                  mode: task.isOnHold
+                                    ? 'resume_hold'
+                                    : canManageHoldDirect
+                                      ? 'place_hold'
+                                      : 'request_hold',
+                                  targetType: 'task',
+                                  task,
+                                })
+                              }
+                              className={`p-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-40 ${
+                                task.isOnHold
+                                  ? 'text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/60'
+                                  : 'text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/60'
+                              }`}
+                              title={
+                                task.isOnHold
+                                  ? 'استئناف المهمة من التعليق'
+                                  : canManageHoldDirect
+                                    ? 'تعليق المهمة (Hold)'
+                                    : 'طلب تعليق المهمة'
+                              }
+                            >
+                              {task.isOnHold ? (
+                                <PlayCircle className="w-3.5 h-3.5" />
+                              ) : (
+                                <PauseCircle className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+
                           <button
                             onClick={() => {
                               setEditingTaskId(task.id);
@@ -2084,6 +2661,47 @@ ${client.driveFolderUrl ? `• رابط المجلد: ${client.driveFolderUrl}\n
         message={confirmModalConfig.message}
         confirmText={confirmModalConfig.confirmText}
         variant={confirmModalConfig.variant}
+      />
+
+      {/* Phase 3: Formal Hold Modal (Client & Task Hold / Resume / Request) */}
+      <HoldModal
+        isOpen={holdModalState.isOpen}
+        onClose={() => setHoldModalState((prev) => ({ ...prev, isOpen: false }))}
+        mode={holdModalState.mode}
+        targetType={holdModalState.targetType}
+        targetLabel={
+          holdModalState.targetType === 'client'
+            ? client.clientName
+            : holdModalState.task?.title || ''
+        }
+        currentReason={
+          holdModalState.targetType === 'client'
+            ? client.holdReason
+            : holdModalState.task?.holdReason
+        }
+        currentStartDate={
+          holdModalState.targetType === 'client'
+            ? client.holdStartDate
+            : holdModalState.task?.holdStartDate
+        }
+        currentExpectedResumeDate={
+          holdModalState.targetType === 'client'
+            ? client.holdExpectedResumeDate
+            : holdModalState.task?.holdExpectedResumeDate
+        }
+        onConfirmHold={handleConfirmHoldAction}
+        onConfirmResume={handleConfirmResumeAction}
+      />
+
+      {/* Phase 3: Task Template Modal (Preview & Apply Standard Package Tasks) */}
+      <TaskTemplateModal
+        isOpen={isTemplateModalOpen}
+        onClose={() => setIsTemplateModalOpen(false)}
+        clientName={client.clientName}
+        defaultStartDate={client.startDate}
+        existingTaskCount={clientTasks.length}
+        defaultAssignee={client.ownerName || client.accountManager || ''}
+        onApplyTemplate={handleApplyTaskTemplate}
       />
 
     </div>

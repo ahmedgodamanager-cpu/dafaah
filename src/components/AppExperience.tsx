@@ -13,34 +13,24 @@ import {
   BarChart3,
   Archive,
   Bell,
-  BookOpen,
   CheckSquare,
   DatabaseBackup,
-  Download,
-  Gauge,
   LayoutDashboard,
-  ListTodo,
   Menu,
   Moon,
   Plus,
-  Printer,
   RefreshCw,
-  RotateCcw,
   Search,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Sun,
-  Upload,
   X,
   Calendar,
   Users,
   Server,
   Briefcase,
   LogOut,
-  FileText,
-  Wifi,
-  WifiOff,
 } from "lucide-react";
 import { TaskAlert, AppNotification, ConnectionStatus } from "../types";
 import { Logo } from "./Logo";
@@ -214,7 +204,8 @@ export function AppPageTransition({
   );
 }
 
-type View = "dashboard" | "focus" | "activations" | "reports" | "calendar" | "users" | "operations" | "sla" | "archive" | "workload" | "portal";
+export type AppView = "dashboard" | "operations" | "activations" | "calendar" | "reports" | "archive" | "users" | "audit" | "exports" | "portal";
+type View = AppView;
 interface AppHeaderProps {
   searchQuery: string;
   onSearchChange: (query: string) => void;
@@ -223,27 +214,16 @@ interface AppHeaderProps {
   onOpenAlerts: () => void;
   onOpenAddClient: () => void;
   onOpenAddActivation: () => void;
-  /** Loads the demo data. Only passed for admins; the menu item is hidden otherwise. */
-  onResetData?: () => void;
-  onExportCSV: () => void;
-  onImportCSV: () => void;
   selectedClientId: string | null;
   onBackToDashboard: () => void;
   activeView: View;
   onViewChange: (view: View) => void;
   isDarkMode: boolean;
   onToggleDarkMode: () => void;
-  isReadingMode?: boolean;
-  onToggleReadingMode?: () => void;
   onLogout?: () => void;
   userRole?: string;
-  onEmergencyRecovery?: () => void;
   connectionStatus?: ConnectionStatus;
   onOpenEscalation?: () => void;
-  onOpenExecutiveReport?: () => void;
-  onSyncTasksMatrix?: () => void;
-  /** Full backup download (admins only; hidden when not passed). */
-  onDownloadBackup?: () => void;
 }
 
 /** The entire app header lives here so visual behaviour is owned by one file. */
@@ -289,7 +269,7 @@ export function AppHeader(props: AppHeaderProps) {
     (alert) => alert.severity === "critical",
   ).length;
   const unreadNotifsCount = props.notifications?.filter(n => !n.isRead).length || 0;
-  const totalAlertsCount = props.alerts.length + unreadNotifsCount;
+  const bellBadgeCount = unreadNotifsCount;
   
   const goTo = (view: View) => {
     props.onBackToDashboard();
@@ -297,15 +277,18 @@ export function AppHeader(props: AppHeaderProps) {
     setMobileOpen(false);
   };
 
+  const canCreateClient =
+    props.userRole === 'admin' ||
+    props.userRole === 'account_manager' ||
+    props.userRole === 'department_head';
+
   const navigation = [
     { id: "dashboard" as const, label: "الرئيسية", icon: LayoutDashboard },
     { id: "operations" as const, label: "الأوبريشن", icon: Server },
     { id: "activations" as const, label: "التفعيلات", icon: Activity },
-    { id: "focus" as const, label: "المتابعة", icon: ListTodo },
-    { id: "archive" as const, label: "الأرشيف", icon: Archive },
     { id: "calendar" as const, label: "التقويم", icon: Calendar },
     { id: "reports" as const, label: "التقارير", icon: BarChart3 },
-    ...((props.userRole === 'admin' || props.userRole === 'account_manager_head' || props.userRole === 'manager') ? [{ id: "sla" as const, label: "أداء الـ SLA", icon: Gauge }] : []),
+    { id: "archive" as const, label: "الأرشيف", icon: Archive },
     ...(props.userRole === 'admin' ? [{ id: "users" as const, label: "المستخدمين", icon: Users }] : []),
   ];
   return (
@@ -314,8 +297,8 @@ export function AppHeader(props: AppHeaderProps) {
         dir="rtl"
         className="sticky top-0 z-40 border-b border-slate-200/70 bg-[#fbfaf8]/90 backdrop-blur-xl dark:border-[#27272a] dark:bg-[#09090b]/90"
       >
-      <div className="mx-auto max-w-[1600px] px-4 sm:px-6 lg:px-8">
-        <div className="flex h-[72px] items-center justify-between gap-3">
+      <div className="mx-auto max-w-[1600px] px-3 sm:px-6 lg:px-8">
+        <div className="flex h-[68px] sm:h-[72px] items-center justify-between gap-2 sm:gap-3">
           <motion.button
             onClick={() => goTo("dashboard")}
             whileTap={{ scale: 0.97 }}
@@ -340,7 +323,7 @@ export function AppHeader(props: AppHeaderProps) {
                   title={item.label}
                   aria-label={item.label}
                   aria-current={active ? "page" : undefined}
-                  className={`relative flex items-center shrink-0 gap-2 rounded-xl px-2.5 py-2 text-[15px] font-bold whitespace-nowrap transition-colors min-[1720px]:gap-1.5 min-[1720px]:text-[14px] ${active ? "text-white" : "text-slate-500 hover:text-slate-900 dark:text-[#a1a1aa] dark:hover:text-[#fafafa]"}`}
+                  className={`relative flex items-center shrink-0 gap-2 rounded-xl px-3 py-2 text-[14px] font-bold whitespace-nowrap transition-colors ${active ? "text-white" : "text-slate-500 hover:text-slate-900 dark:text-[#a1a1aa] dark:hover:text-[#fafafa]"}`}
                 >
                   {active && (
                     <motion.span
@@ -370,8 +353,8 @@ export function AppHeader(props: AppHeaderProps) {
                       />
                     </motion.span>
                   )}
-                  <Icon className="relative h-4 w-4 min-[1720px]:h-3.5 min-[1720px]:w-3.5" />
-                  <span className={`relative whitespace-nowrap ${active ? "" : "hidden min-[1720px]:inline"}`}>{item.label}</span>
+                  <Icon className="relative h-4 w-4" />
+                  <span className={`relative whitespace-nowrap ${active ? "" : "hidden xl:inline"}`}>{item.label}</span>
                 </motion.button>
               );
             })}
@@ -389,11 +372,12 @@ export function AppHeader(props: AppHeaderProps) {
                 />
               </div>
             )}
-            <div ref={toolsRef} className="relative hidden sm:block">
+            <div ref={toolsRef} className="relative">
               <button
                 onClick={() => setToolsOpen((value) => !value)}
                 className={`grid h-9 w-9 place-items-center rounded-xl border text-slate-500 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-[#27272a] dark:text-[#a1a1aa] dark:hover:border-indigo-500/50 ${toolsOpen ? "border-indigo-400 bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300" : "border-slate-200 bg-[var(--surface)]"}`}
                 title="الأدوات"
+                aria-label="الأدوات"
               >
                 <SlidersHorizontal className="h-4 w-4" />
               </button>
@@ -415,28 +399,6 @@ export function AppHeader(props: AppHeaderProps) {
                           props.onOpenAddActivation();
                         }}
                       />
-                      <ExperienceTool
-                        icon={BookOpen}
-                        label={
-                          props.isReadingMode
-                            ? "إلغاء نمط القراءة"
-                            : "نمط القراءة"
-                        }
-                        onClick={() => {
-                          setToolsOpen(false);
-                          props.onToggleReadingMode?.();
-                        }}
-                      />
-                      {props.onOpenExecutiveReport && (
-                        <ExperienceTool
-                          icon={FileText}
-                          label="ملخص الأداء التنفيذي (PDF)"
-                          onClick={() => {
-                            setToolsOpen(false);
-                            props.onOpenExecutiveReport?.();
-                          }}
-                        />
-                      )}
                       {props.onOpenEscalation && (
                         <ExperienceTool
                           icon={ShieldAlert}
@@ -447,69 +409,21 @@ export function AppHeader(props: AppHeaderProps) {
                           }}
                         />
                       )}
-                      {props.onSyncTasksMatrix && (
-                        <ExperienceTool
-                          icon={Sparkles}
-                          label="تحديث مصفوفة مهام العملاء الحاليين"
-                          onClick={() => {
-                            setToolsOpen(false);
-                            props.onSyncTasksMatrix?.();
-                          }}
-                        />
-                      )}
-                      <div className="my-1 border-t border-[var(--border)] dark:border-[#27272a]" />
                       <ExperienceTool
-                        icon={Printer}
-                        label="طباعة التقرير"
+                        icon={DatabaseBackup}
+                        label="مركز التصدير والنسخ الاحتياطي"
                         onClick={() => {
                           setToolsOpen(false);
-                          window.print();
+                          goTo("exports");
                         }}
                       />
-                      <ExperienceTool
-                        icon={Download}
-                        label="تصدير CSV"
-                        onClick={() => {
-                          setToolsOpen(false);
-                          props.onExportCSV();
-                        }}
-                      />
-                      <ExperienceTool
-                        icon={Upload}
-                        label="استيراد CSV"
-                        onClick={() => {
-                          setToolsOpen(false);
-                          props.onImportCSV();
-                        }}
-                      />
-                      {props.onDownloadBackup && (
+                      {props.userRole === 'admin' && (
                         <ExperienceTool
-                          icon={DatabaseBackup}
-                          label="تنزيل نسخة احتياطية كاملة"
+                          icon={ShieldCheck}
+                          label="سجل التدقيق (Audit Log)"
                           onClick={() => {
                             setToolsOpen(false);
-                            props.onDownloadBackup?.();
-                          }}
-                        />
-                      )}
-                      {props.onEmergencyRecovery && props.userRole === 'admin' && (
-                        <ExperienceTool
-                          icon={RotateCcw}
-                          label="استرجاع المهام من السجل"
-                          onClick={() => {
-                            setToolsOpen(false);
-                            props.onEmergencyRecovery?.();
-                          }}
-                        />
-                      )}
-                      {props.onResetData && (
-                        <ExperienceTool
-                          danger
-                          icon={RotateCcw}
-                          label="استعادة البيانات"
-                          onClick={() => {
-                            setToolsOpen(false);
-                            props.onResetData?.();
+                            goTo("audit");
                           }}
                         />
                       )}
@@ -595,25 +509,28 @@ export function AppHeader(props: AppHeaderProps) {
               )}
             </button>
             <button
+              type="button"
               onClick={() => {
                 props.onOpenAlerts();
                 if ('Notification' in window && Notification.permission === 'default') {
                   Notification.requestPermission();
                 }
               }}
-              className="relative grid h-9 w-9 place-items-center rounded-xl border border-slate-200 bg-white text-slate-500 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-[#27272a] dark:bg-[#18181b] dark:text-[#a1a1aa]"
-              aria-label="التنبيهات"
+              className="relative grid h-9 w-9 place-items-center rounded-xl border border-slate-200 bg-white text-slate-500 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-[#27272a] dark:bg-[#18181b] dark:text-[#a1a1aa] cursor-pointer"
+              aria-label={bellBadgeCount > 0 ? `الإشعارات (${bellBadgeCount} غير مقروء)` : 'الإشعارات والتنبيهات'}
+              title={bellBadgeCount > 0 ? `${bellBadgeCount} إشعار غير مقروء` : 'مركز الإشعارات والتنبيهات'}
             >
               <Bell className="h-4 w-4" />
-              {totalAlertsCount > 0 && (
+              {bellBadgeCount > 0 && (
                 <span
-                  className={`absolute -left-1 -top-1 grid min-w-4 h-4 place-items-center rounded-full px-1 text-[9px] font-black text-white ${criticalCount ? "bg-rose-500" : (unreadNotifsCount ? "bg-indigo-500" : "bg-indigo-600")}`}
+                  data-unread-badge
+                  className={`absolute -left-1 -top-1 grid min-w-4 h-4 place-items-center rounded-full px-1 text-[9px] font-black font-mono tabular-nums text-white ${criticalCount ? "bg-rose-500" : "bg-indigo-600"}`}
                 >
-                  {totalAlertsCount > 9 ? "+9" : totalAlertsCount}
+                  {bellBadgeCount > 99 ? "+99" : bellBadgeCount}
                 </span>
               )}
             </button>
-            {!props.isReadingMode && (
+            {canCreateClient && (
               <motion.button
                 onClick={props.onOpenAddClient}
                 whileHover={{
@@ -654,7 +571,7 @@ export function AppHeader(props: AppHeaderProps) {
               animate={{ x: 0 }}
               exit={{ x: "100%" }}
               transition={{ type: "spring", damping: 28, stiffness: 280 }}
-              className="fixed inset-y-0 right-0 z-50 w-[min(320px,88vw)] bg-white dark:bg-[#18181b] p-5 shadow-2xl border-l dark:border-[#27272a] lg:hidden"
+              className="fixed inset-y-0 right-0 z-50 w-[min(320px,88vw)] bg-white dark:bg-[#18181b] p-5 shadow-2xl border-l dark:border-[#27272a] overflow-y-auto lg:hidden"
             >
               <div className="flex items-center justify-between border-b border-slate-100 pb-4 dark:border-[#27272a]">
                 <Logo size="sm" />
@@ -690,7 +607,7 @@ export function AppHeader(props: AppHeaderProps) {
                   );
                 })}
               </nav>
-              {!props.isReadingMode && (
+              {canCreateClient && (
                 <button
                   onClick={() => {
                     setMobileOpen(false);

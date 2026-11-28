@@ -1,16 +1,16 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, X } from 'lucide-react';
+import { AlertTriangle, X, Info, CheckCircle2, Loader2 } from 'lucide-react';
 
 interface ConfirmationModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   title: string;
   message: string;
   confirmText?: string;
   cancelText?: string;
-  variant?: 'danger' | 'warning' | 'info' | 'primary' | 'success' | string;
+  variant?: 'danger' | 'warning' | 'info' | 'primary' | 'success';
 }
 
 export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
@@ -23,82 +23,145 @@ export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
   cancelText = 'إلغاء',
   variant = 'danger',
 }) => {
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Safe default: focus Cancel button when opened, and close on Escape key
+  useEffect(() => {
+    if (!isOpen) {
+      setSubmitting(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      cancelBtnRef.current?.focus();
+    }, 30);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isOpen, onClose, submitting]);
+
   if (!isOpen) return null;
 
-  const variantStyles: Record<string, { bg: string; iconBg: string }> = {
+  const variantConfig = {
     danger: {
-      bg: 'bg-rose-600 hover:bg-rose-700 focus:ring-rose-500',
-      iconBg: 'bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400',
+      iconBg: 'bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400',
+      confirmBg: 'bg-rose-600 hover:bg-rose-700 text-white shadow-rose-600/20',
+      Icon: AlertTriangle,
     },
     warning: {
-      bg: 'bg-amber-600 hover:bg-amber-700 focus:ring-amber-500',
-      iconBg: 'bg-amber-100 dark:bg-amber-950 text-amber-600 dark:text-amber-400',
+      iconBg: 'bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400',
+      confirmBg: 'bg-amber-600 hover:bg-amber-700 text-white shadow-amber-600/20',
+      Icon: AlertTriangle,
     },
     info: {
-      bg: 'bg-indigo-600 hover:bg-indigo-700 focus:ring-indigo-500',
-      iconBg: 'bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400',
+      iconBg: 'bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400',
+      confirmBg: 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-600/20',
+      Icon: Info,
     },
     primary: {
-      bg: 'bg-blue-600 hover:bg-blue-700 focus:ring-blue-500',
-      iconBg: 'bg-blue-100 dark:bg-blue-950 text-blue-600 dark:text-blue-400',
+      iconBg: 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-400',
+      confirmBg: 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-600/20',
+      Icon: Info,
     },
     success: {
-      bg: 'bg-emerald-600 hover:bg-emerald-700 focus:ring-emerald-500',
-      iconBg: 'bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400',
+      iconBg: 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400',
+      confirmBg: 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-600/20',
+      Icon: CheckCircle2,
     },
   };
 
-  const style = variantStyles[variant] || variantStyles.danger;
+  const { iconBg, confirmBg, Icon } = variantConfig[variant] || variantConfig.danger;
 
-  return createPortal(
-    <div className="fixed inset-0 z-[100] overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-[var(--surface)] rounded-2xl max-w-md w-full shadow-2xl overflow-hidden border border-[var(--border)] animate-in zoom-in-95 duration-200">
+  const handleConfirmClick = async () => {
+    if (submitting) return;
+    try {
+      setSubmitting(true);
+      await onConfirm();
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
-        
-        {/* Header */}
-        <div className="p-4 border-b border-[var(--border)] flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className={`p-2 rounded-xl ${style.iconBg}`}>
-              <AlertTriangle className="w-5 h-5" />
-            </div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">{title}</h3>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1 text-slate-400 hover:text-[var(--text-muted)] dark:hover:text-slate-200 rounded-lg transition-colors"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Content */}
+  const modal = (
+    <div
+      className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150"
+      dir="rtl"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="confirm-modal-title"
+      onClick={() => {
+        if (!submitting) onClose();
+      }}
+    >
+      <div
+        className="bg-[var(--surface)] w-full max-w-md rounded-2xl shadow-2xl border border-[var(--border)] overflow-hidden animate-in zoom-in-95 duration-150"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="p-6">
-          <p className="text-sm text-[var(--text-muted)] leading-relaxed">
-            {message}
-          </p>
-        </div>
+          <div className="flex items-start gap-4">
+            <div className={`p-3 rounded-2xl shrink-0 ${iconBg}`}>
+              <Icon className="w-6 h-6" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-2">
+                <h3
+                  id="confirm-modal-title"
+                  className="text-base font-bold text-[var(--text)] leading-snug"
+                >
+                  {title}
+                </h3>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={onClose}
+                  className="p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] rounded-xl transition-colors cursor-pointer disabled:opacity-40"
+                  aria-label="إغلاق"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-sm text-[var(--text-muted)] mt-2.5 leading-relaxed whitespace-pre-line">
+                {message}
+              </p>
+            </div>
+          </div>
 
-        {/* Actions */}
-        <div className="p-4 bg-slate-50 dark:bg-slate-800/50 border-t border-[var(--border)] flex items-center justify-end gap-2.5">
-          <button
-            onClick={onClose}
-            className="px-4 py-2 text-xs font-semibold text-[var(--text)] bg-white dark:bg-slate-800 hover:bg-[var(--surface-hover)] dark:hover:bg-slate-700 border border-[var(--border)] rounded-xl transition-all"
-          >
-            {cancelText}
-          </button>
-          <button
-            onClick={() => {
-              onConfirm();
-              onClose();
-            }}
-            className={`px-4 py-2 text-xs font-bold text-white rounded-xl shadow-xs transition-all ${style.bg}`}
-          >
-            {confirmText}
-          </button>
+          <div className="mt-6 flex items-center justify-end gap-2.5">
+            <button
+              ref={cancelBtnRef}
+              type="button"
+              disabled={submitting}
+              onClick={onClose}
+              className="px-4 py-2.5 text-sm font-bold text-[var(--text)] bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-[var(--border)] rounded-xl transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50"
+            >
+              {cancelText}
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleConfirmClick}
+              className={`px-4 py-2.5 text-sm font-bold rounded-xl shadow-sm transition-all cursor-pointer inline-flex items-center gap-2 disabled:opacity-60 ${confirmBg}`}
+            >
+              {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>{confirmText}</span>
+            </button>
+          </div>
         </div>
-
       </div>
-    </div>,
-    document.body
+    </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modal, document.body) : modal;
 };
+
+export default ConfirmationModal;

@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { X, CheckSquare, Calendar, Tag, FileText, User, AlertTriangle, Zap } from 'lucide-react';
 import { TaskCategory, TaskItem } from '../types';
 import { CATEGORIES_INFO } from '../data/initialClients';
+import { toast } from 'react-hot-toast';
 
 interface AddTaskModalProps {
   isOpen: boolean;
@@ -63,15 +64,15 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) {
-      alert('الرجاء كتابة عنوان التاسك');
+      toast.error('الرجاء كتابة عنوان المهمة');
       return;
     }
     if (!isPlausibleDateStr(dueDate) || (startDate && !isPlausibleDateStr(startDate))) {
-      alert('الرجاء التأكد من التواريخ (السنة غير صحيحة)');
+      toast.error('الرجاء التأكد من التواريخ (السنة غير صحيحة)');
       return;
     }
     if (startDate && dueDate < startDate) {
-      alert('تاريخ التسليم لا يمكن أن يكون قبل تاريخ البداية');
+      toast.error('تاريخ التسليم لا يمكن أن يكون قبل تاريخ البداية');
       return;
     }
 

@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Client, TaskCategory, TaskItem } from '../types';
 import { COMPANY_OPTIONS } from '../data/initialClients';
 import { getDaysDifference, formatDateArabic, parseDate, getTodayStr, formatDateToYYYYMMDD } from '../utils/dateUtils';
+import { escapeCsvCell, triggerTextFileDownload } from '../utils/exportSanitizer';
 import {
   Printer,
   Download,
@@ -267,22 +268,26 @@ export const ExecutiveReportModal: React.FC<ExecutiveReportModalProps> = ({
 
   const handleExportCSV = () => {
     const headers = ['القسم', 'إجمالي المهام', 'المنجز بالموعد', 'المنجز متأخراً', 'المتأخر حالياً', 'نسبة الـ SLA', 'تقييم الأداء'];
-    const rows = tasksAnalysis.departments.map(d => [
-      `"${d.name}"`,
-      d.total,
-      d.completedOnTime,
-      d.completedLate,
-      d.overdue,
-      `${d.slaRate}%`,
-      `"${d.statusRating}"`,
-    ]);
+    const rows = tasksAnalysis.departments.map(d =>
+      [
+        d.name,
+        d.total,
+        d.completedOnTime,
+        d.completedLate,
+        d.overdue,
+        `${d.slaRate}%`,
+        d.statusRating,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
 
-    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `executive-sla-report-${getTodayStr()}.csv`;
-    link.click();
+    const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\n');
+    triggerTextFileDownload(
+      csvContent,
+      `executive-sla-report-${getTodayStr()}.csv`,
+      'text/csv;charset=utf-8;'
+    );
     toast.success('تم تصدير التقرير التنفيذي بنجاح');
   };
 

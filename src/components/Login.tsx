@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { signInWithPopup, GoogleAuthProvider } from 'firebase/auth';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
 import { auth, db } from '../firebase';
+import { getArabicErrorMessage } from '../utils/errorMessages';
 
 export const Login: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
@@ -22,21 +23,20 @@ export const Login: React.FC = () => {
       const userDoc = await getDoc(userDocRef);
       
       if (!userDoc.exists()) {
-        let role = 'pending';
-        if (userCredential.user.email === 'ahmedgoda.manager@gmail.com') {
-           role = 'admin'; 
-        }
-
         await setDoc(userDocRef, {
           email: userCredential.user.email,
           name: userCredential.user.displayName || 'مستخدم جديد',
-          role,
+          role: 'pending',
+          status: 'pending',
+          isSuspended: true,
+          isActive: false,
+          departments: [],
           createdAt: new Date().toISOString()
         });
       }
     } catch (err: any) {
       console.error(err);
-      setError(err.message || 'حدث خطأ أثناء الاتصال بحساب Google');
+      setError(getArabicErrorMessage(err, { context: 'auth' }));
     } finally {
       setLoading(false);
     }

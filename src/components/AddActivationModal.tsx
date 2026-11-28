@@ -10,6 +10,7 @@ import {
   ActivationStatus,
   Client 
 } from '../types';
+import { toast } from 'react-hot-toast';
 
 interface AddActivationModalProps {
   isOpen: boolean;
@@ -173,7 +174,7 @@ export const AddActivationModal: React.FC<AddActivationModalProps> = ({
   const toggleDeptActive = (deptId: DepartmentType) => {
     if (activeDepts.includes(deptId)) {
       if (activeDepts.length === 1) {
-        alert('يجب اختيار قسم نشط واحد على الأقل');
+        toast.error('يجب اختيار قسم نشط واحد على الأقل');
         return;
       }
       setActiveDepts(prev => prev.filter(d => d !== deptId));
@@ -195,14 +196,14 @@ export const AddActivationModal: React.FC<AddActivationModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!clientId) {
-      alert('يرجى اختيار العميل');
+      toast.error('يرجى اختيار العميل');
       return;
     }
 
     if (initialActivation) {
       // Editing existing single activation
       if (!singleTitle.trim()) {
-        alert('يرجى كتابة التفعيل اليومي للقسم');
+        toast.error('يرجى كتابة التفعيل اليومي للقسم');
         return;
       }
 
@@ -222,7 +223,7 @@ export const AddActivationModal: React.FC<AddActivationModalProps> = ({
     } else {
       // Creating activations for active checked departments
       if (activeDepts.length === 0) {
-        alert('يرجى اختيار قسم واحد على الأقل للعميل');
+        toast.error('يرجى اختيار قسم واحد على الأقل للعميل');
         return;
       }
 
@@ -232,7 +233,7 @@ export const AddActivationModal: React.FC<AddActivationModalProps> = ({
         const form = deptForms[deptId];
         if (!form.title.trim()) {
           const deptName = DEPARTMENTS.find(d => d.id === deptId)?.labelAr || deptId;
-          alert(`يرجى كتابة التفعيل اليومي الخاص بـ (${deptName})`);
+          toast.error(`يرجى كتابة التفعيل اليومي الخاص بـ (${deptName})`);
           return;
         }
 

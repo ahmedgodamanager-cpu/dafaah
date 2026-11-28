@@ -2,17 +2,25 @@ import React, { useState, useMemo } from 'react';
 import { Client, FilterState, DashboardConfig } from '../types';
 import { ClientCard } from './ClientCard';
 import { ClientListTable } from './ClientListTable';
-import { Archive, LayoutGrid, List, Building2, ChevronUp, ChevronDown, Inbox, RotateCcw } from 'lucide-react';
+import { ConfirmationModal } from './ConfirmationModal';
+import { EmptyStateCard } from './LoadingSkeletons';
+import { Archive, LayoutGrid, List, Building2, ChevronUp, ChevronDown, Inbox, RotateCcw, Trash2, Shield } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { isAdminUser } from '../utils/userStatusUtils';
+import { matchesArabicQuery } from '../utils/searchUtils';
 
 export interface ArchiveTabProps {
   clients: Client[];
+  deletedClients?: Client[];
+  onRestoreDeletedClient?: (clientId: string) => Promise<boolean>;
   searchQuery?: string;
+  onClearSearch?: () => void;
   /** Not applied: the dashboard filters are not visible on the archive page. */
   filterState?: FilterState;
   onSelectClient: (id: string) => void;
-  onEditClient: (client: Client) => void;
-  onDeleteClient: (id: string) => void;
-  onArchiveToggle: (client: Client) => void;
+  onEditClient?: (client: Client) => void;
+  onDeleteClient?: (id: string) => void;
+  onArchiveToggle?: (client: Client) => void;
   onAddTask: (clientId: string) => void;
   dashboardConfig: DashboardConfig;
   setDashboardConfig?: React.Dispatch<React.SetStateAction<DashboardConfig>>;
@@ -21,7 +29,10 @@ export interface ArchiveTabProps {
 
 export const ArchiveTab: React.FC<ArchiveTabProps> = ({
   clients,
+  deletedClients = [],
+  onRestoreDeletedClient,
   searchQuery = '',
+  onClearSearch,
   onSelectClient,
   onEditClient,
   onDeleteClient,
@@ -31,37 +42,35 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
   setDashboardConfig,
   usersMap,
 }) => {
+  const { user, profile, claimRole } = useAuth();
+  const isAdmin = isAdminUser(user, profile, claimRole);
   const [viewMode, setViewMode] = useState<'grid' | 'table'>(dashboardConfig.viewMode || 'grid');
   const [expandedCompanies, setExpandedCompanies] = useState<Record<string, boolean>>({});
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [clientToRestoreDeleted, setClientToRestoreDeleted] = useState<Client | null>(null);
 
   const toggleCompanySection = (company: string) => {
-    // true = collapsed. (`prev === false ? true : false` turned the first click into a no-op.)
     setExpandedCompanies(prev => ({ ...prev, [company]: !prev[company] }));
   };
 
   // Filter only archived / completed / lost clients
   const archivedClients = useMemo(() => {
     return clients.filter(client => {
-      // Must be archived or completed or lost
       const isArchived = client.isArchived || client.caseStatus === 'مكتمل' || client.isLost;
       if (!isArchived) return false;
 
-      // Search query
-      const q = searchQuery.toLowerCase().trim();
-      if (q) {
-        const matches =
-          (client.clientName || '').toLowerCase().includes(q) ||
-          (client.companyName && client.companyName.toLowerCase().includes(q)) ||
-          (client.code || '').toLowerCase().includes(q) ||
-          (client.clientNumber || '').includes(q) ||
-          (client.groupName || '').toLowerCase().includes(q) ||
-          (client.contract && client.contract.toLowerCase().includes(q));
-        if (!matches) return false;
+      if (searchQuery.trim()) {
+        return matchesArabicQuery(
+          searchQuery,
+          client.clientName,
+          client.companyName,
+          client.code,
+          client.clientNumber,
+          client.groupName,
+          client.contract
+        );
       }
 
-      // The dashboard's card filters (status / company / contract) are NOT applied here: they are
-      // not visible on this page, so e.g. a "نشط" filter chosen on the dashboard hid every archived
-      // client with no way to see why.
       return true;
     });
   }, [clients, searchQuery]);
@@ -133,15 +142,22 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
 
       {/* Empty State */}
       {archivedClients.length === 0 ? (
-        <div className="text-center py-16 bg-[var(--surface)] rounded-2xl border border-dashed border-[var(--border)] p-8 shadow-xs">
-          <div className="w-14 h-14 bg-amber-50 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 rounded-full flex items-center justify-center mx-auto mb-3">
-            <Inbox className="w-7 h-7" />
-          </div>
-          <h3 className="text-base font-bold text-[var(--text)]">الأرشيف فارغ</h3>
-          <p className="text-xs text-[var(--text-muted)] mt-1.5 max-w-sm mx-auto">
-            لا توجد أي حسابات عملاء مؤرشفة أو مكتملة حالياً مطابقة لشروط البحث والفلاتر.
-          </p>
-        </div>
+        searchQuery.trim() ? (
+          <EmptyStateCard
+            isFilterEmpty
+            title="لا توجد نتائج مطابقة"
+            description="لم يتم العثور على عملاء مؤرشفين يطابقون كلمة البحث الحالية."
+            actionLabel={onClearSearch ? 'مسح الفلاتر' : undefined}
+            onAction={onClearSearch}
+          />
+        ) : (
+          <EmptyStateCard
+            isFilterEmpty={false}
+            icon={<Inbox className="w-6 h-6" />}
+            title="الأرشيف فارغ"
+            description="لا توجد أي حسابات عملاء مؤرشفة أو مكتملة حالياً."
+          />
+        )
       ) : (
         <div className="space-y-6">
           {companies.map(company => {
@@ -214,6 +230,117 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
           })}
         </div>
       )}
+
+      {/* Admin-only Soft-Deleted Clients (Trash / Restore) */}
+      {isAdmin && (
+        <div className="bg-[var(--surface)] rounded-2xl border border-rose-200/70 dark:border-rose-900/50 overflow-hidden shadow-xs mt-8" dir="rtl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-3.5 bg-rose-50/70 dark:bg-rose-950/30 border-b border-rose-200/60 dark:border-rose-900/40">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-400">
+                <Trash2 className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-rose-900 dark:text-rose-200 flex items-center gap-2">
+                  <span>سلة المحذوفات (حذف ناعم)</span>
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                    <Shield className="w-3 h-3" />
+                    مدير النظام فقط
+                  </span>
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 font-bold font-mono border border-rose-200 dark:border-rose-800">
+                    {deletedClients.length}
+                  </span>
+                </h3>
+                <p className="text-[11px] text-rose-700/80 dark:text-rose-300/80 mt-0.5">
+                  العملاء المحذوفون مستبعدون من جميع القوائم والتقارير ويمكن استعادتهم هنا بدون فقدان بياناتهم.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {deletedClients.length === 0 ? (
+            <div className="p-6 text-center text-xs text-[var(--text-muted)]">
+              لا يوجد عملاء محذوفون حالياً في سلة المحذوفات.
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border)]">
+              {deletedClients.map((client) => {
+                const deletedByName =
+                  (client.deletedBy && usersMap?.[client.deletedBy]) || client.deletedBy || 'غير معروف';
+                const deletedDateLabel = client.deletedAt
+                  ? new Date(client.deletedAt).toLocaleString('ar-EG', {
+                      year: 'numeric',
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : 'غير محدد';
+                return (
+                  <div
+                    key={client.id}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-900/40 transition-colors"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-bold text-sm text-[var(--text)]">{client.clientName}</span>
+                        {client.code && (
+                          <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[var(--text-muted)]">
+                            {client.code}
+                          </span>
+                        )}
+                        {client.companyName && (
+                          <span className="text-[11px] text-[var(--text-muted)]">{client.companyName}</span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--text-muted)]">
+                        <span>تاريخ الحذف: {deletedDateLabel}</span>
+                        <span>بواسطة: {deletedByName}</span>
+                        {client.deleteReason && <span>السبب: {client.deleteReason}</span>}
+                      </div>
+                    </div>
+                    {onRestoreDeletedClient && (
+                      <button
+                        type="button"
+                        disabled={restoringId === client.id}
+                        onClick={() => setClientToRestoreDeleted(client)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors disabled:opacity-50 shrink-0 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{restoringId === client.id ? 'جاري الاستعادة...' : 'استعادة العميل'}</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Confirmation dialog before restoring soft-deleted client */}
+      <ConfirmationModal
+        isOpen={!!clientToRestoreDeleted}
+        onClose={() => setClientToRestoreDeleted(null)}
+        onConfirm={async () => {
+          if (!clientToRestoreDeleted || !onRestoreDeletedClient) return;
+          setRestoringId(clientToRestoreDeleted.id);
+          try {
+            await onRestoreDeletedClient(clientToRestoreDeleted.id);
+          } finally {
+            setRestoringId(null);
+            setClientToRestoreDeleted(null);
+          }
+        }}
+        title="تأكيد استعادة العميل"
+        message={
+          clientToRestoreDeleted
+            ? `هل أنت متأكد من استعادة العميل "${clientToRestoreDeleted.clientName}" من سلة المحذوفات؟ سيعود العميل للظهور في القوائم والتقارير النشطة.`
+            : ''
+        }
+        confirmText="استعادة العميل"
+        cancelText="إلغاء"
+        variant="success"
+      />
     </div>
   );
 };

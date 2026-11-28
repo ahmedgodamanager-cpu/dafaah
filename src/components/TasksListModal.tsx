@@ -1,9 +1,10 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Calendar, Users, Search, TrendingUp, Smartphone, Circle, Trash2 } from 'lucide-react';
 import { formatDateArabic } from '../utils/dateUtils';
 import { CATEGORIES_INFO } from '../data/initialClients';
 import { TaskCategory } from '../types';
+import { ConfirmationModal } from './ConfirmationModal';
 
 export interface TaskDisplayItem {
   id: string; // unique key
@@ -42,6 +43,17 @@ export const TasksListModal: React.FC<TasksListModalProps> = ({
   onDeleteTask,
   emptyMessage = "لا توجد مهام مطابقة",
 }) => {
+  const [taskToDelete, setTaskToDelete] = useState<TaskDisplayItem | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || taskToDelete) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, taskToDelete, onClose]);
+
   if (!isOpen) return null;
 
   return createPortal(
@@ -128,9 +140,7 @@ export const TasksListModal: React.FC<TasksListModalProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (window.confirm(`هل أنت متأكد من حذف المهمة "${item.taskTitle}" نهائياً؟`)) {
-                            onDeleteTask(item.clientId, item.id);
-                          }
+                          setTaskToDelete(item);
                         }}
                         className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-xl transition-all shrink-0 cursor-pointer"
                         title="حذف المهمة نهائياً"
@@ -145,6 +155,22 @@ export const TasksListModal: React.FC<TasksListModalProps> = ({
           )}
         </div>
       </div>
+
+      <ConfirmationModal
+        isOpen={!!taskToDelete}
+        onClose={() => setTaskToDelete(null)}
+        onConfirm={() => {
+          if (taskToDelete && onDeleteTask) {
+            onDeleteTask(taskToDelete.clientId, taskToDelete.taskId || taskToDelete.id);
+          }
+          setTaskToDelete(null);
+        }}
+        title="حذف المهمة"
+        message={`هل أنت متأكد من حذف المهمة "${taskToDelete?.taskTitle || ''}" الخاصة بالعميل "${taskToDelete?.clientName || ''}" نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`}
+        confirmText="حذف المهمة"
+        cancelText="إلغاء"
+        variant="danger"
+      />
     </div>,
     document.body
   );

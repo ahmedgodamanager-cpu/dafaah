@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback, Suspense, lazy } from
 import { Client, TaskItem, FilterState, TaskAlert, DailyActivation, DashboardConfig } from './types';
 import { generateAlertsForClients, calculateClientProgress, getDaysDifference, getRemainingContractDays, addBusinessDays } from './utils/dateUtils';
 import { Toaster, toast } from 'react-hot-toast';
-import { AppHeader, AppPageTransition } from './components/AppExperience';
+import { AppHeader, AppPageTransition, type AppView } from './components/AppExperience';
 import { StatsOverview } from './components/StatsOverview';
 import { ClientCard } from './components/ClientCard';
 import { ClientListTable } from './components/ClientListTable';
@@ -15,37 +15,54 @@ import { TaskAlertModal } from './components/TaskAlertModal';
 import { TasksListModal } from './components/TasksListModal';
 import { Clock, AlertTriangle } from 'lucide-react';
 import { DashboardCustomizerModal } from './components/DashboardCustomizerModal';
-import { Users, Building2, ChevronUp, ChevronDown, Database, LayoutGrid, List, Archive, ChevronLeft, Home, RotateCcw, ShieldAlert, FileText } from 'lucide-react';
+import { Building2, ChevronUp, ChevronDown, Database, LayoutGrid, List, Archive, ChevronLeft, Home, ArrowLeftRight } from 'lucide-react';
 import { useAuth } from './context/AuthContext';
 import { Login } from './components/Login';
 import { SuspendedUserScreen } from './components/SuspendedUserScreen';
-import { isUserSuspended } from './utils/userStatusUtils';
+import { isUserSuspended, isAdminUser, isLeadershipUser, isManagerUser, mapLegacyRole } from './utils/userStatusUtils';
 import { useFirestoreData } from './hooks/useFirestoreData';
 import { PortalLinkProvider } from './context/PortalLinkContext';
 import type { EscalationRecipient } from './utils/escalationUtils';
-import { portalDocToClient } from './utils/portalUtils';
+import type { TransferCandidateUser } from './utils/clientManagement';
+import { portalDocToClient, sanitizeClientForPortal } from './utils/portalUtils';
 import { useSlaNotifications } from './utils/notificationUtils';
 import { ConfirmationModal } from './components/ConfirmationModal';
 import { checkClientDuplication } from './utils/clientValidation';
-import { collection, onSnapshot, query, getDocs, updateDoc, doc, getDoc, where, writeBatch } from 'firebase/firestore';
+import { collection, onSnapshot, query, getDocs, doc, getDoc } from 'firebase/firestore';
 import { db, waitForSavesToFinish } from './firebase';
 import { ClientPortalView } from './components/ClientPortalView';
-import { recoverCompletedTasksFromActivities, recoverCompletedTasksFromLogs, EmergencyRecoveryReport } from './utils/emergencyRecovery';
-import { EmergencyRecoveryModal } from './components/EmergencyRecoveryModal';
 import { EscalationModal } from './components/EscalationModal';
 import { ExecutiveReportModal } from './components/ExecutiveReportModal';
 import { Footer } from './components/Footer';
+import { matchesArabicQuery } from './utils/searchUtils';
+import {
+  DashboardSkeleton,
+  KanbanBoardSkeleton,
+  TableSkeleton,
+  ClientDetailSkeleton,
+  CalendarSkeleton,
+  ReportsSkeleton,
+  EmptyStateCard,
+} from './components/LoadingSkeletons';
+
+import {
+  WAITING_APPROVAL_EMPTY_STATE_AR,
+  filterClientsByDepartmentScope,
+  filterNotificationsByDepartmentScope,
+  isDepartmentScopedUser,
+  isPendingOrUnassignedDepartmentUser,
+} from './utils/departmentScope';
 
 // استيراد الصفحات والتبويبات بشكل كسول (Lazy Loading & Code Splitting)
 const OperationsTab = lazy(() => import('./components/OperationsTab'));
 const ArchiveTab = lazy(() => import('./components/ArchiveTab'));
 const GlobalActivationsView = lazy(() => import('./components/GlobalActivationsView').then(m => ({ default: m.GlobalActivationsView })));
-const MonthlyReportsView = lazy(() => import('./components/MonthlyReportsView').then(m => ({ default: m.MonthlyReportsView })));
+const ReportsHubView = lazy(() => import('./components/ReportsHubView').then(m => ({ default: m.ReportsHubView })));
 const UsersView = lazy(() => import('./components/UsersView').then(m => ({ default: m.UsersView })));
-const WorkloadDashboardView = lazy(() => import('./components/WorkloadDashboardView').then(m => ({ default: m.WorkloadDashboardView })));
 const CalendarView = lazy(() => import('./components/CalendarView').then(m => ({ default: m.CalendarView })));
-const FocusView = lazy(() => import('./components/FocusView').then(m => ({ default: m.FocusView })));
-const SlaDashboardView = lazy(() => import('./components/SlaDashboardView').then(m => ({ default: m.SlaDashboardView })));
+const AuditLogView = lazy(() => import('./components/AuditLogView').then(m => ({ default: m.AuditLogView })));
+const ExportCenterView = lazy(() => import('./components/ExportCenterView').then(m => ({ default: m.ExportCenterView })));
+const ClientManagementSection = lazy(() => import('./components/ClientManagementSection').then(m => ({ default: m.ClientManagementSection })));
 
 interface CompanyAccordionSectionProps {
   company: string;
@@ -55,9 +72,9 @@ interface CompanyAccordionSectionProps {
   dashboardConfig: DashboardConfig;
   usersMap?: Record<string, string>;
   onSelectClient: (id: string) => void;
-  onEditClient: (client: Client) => void;
-  onDeleteClient: (id: string) => void;
-  onArchiveToggle: (client: Client) => void;
+  onEditClient?: (client: Client) => void;
+  onDeleteClient?: (id: string) => void;
+  onArchiveToggle?: (client: Client) => void;
   onAddTask: (id: string) => void;
   onUpdateClient?: (client: Partial<Client> & { id: string }) => Promise<boolean>;
   onDragStart: (e: React.DragEvent, id: string) => void;
@@ -202,11 +219,21 @@ const CompanyAccordionSection = React.memo<CompanyAccordionSectionProps>(({
 CompanyAccordionSection.displayName = 'CompanyAccordionSection';
 
 export default function App() {
-  const { user, profile, loading: authLoading, logout } = useAuth();
+  const {
+    user,
+    profile,
+    claimRole,
+    effectiveRole,
+    loading: authLoading,
+    logout,
+  } = useAuth();
   const { 
     clients, 
+    deletedClients,
+    allClients,
     notifications, 
-    markNotificationAsRead, 
+    markNotificationAsRead,
+    markNotificationsAsRead,
     loading: dataLoading, 
     updateClient, 
     addClient, 
@@ -216,19 +243,22 @@ export default function App() {
     saveActivation, 
     deleteActivation, 
     deleteClient, 
-    seedInitialData,
-    syncAllClientsTasksMatrix,
+    restoreClient,
     syncSingleClientTasks,
     reorderTasks,
     clearClientTasks,
     getPortalLink,
     flushPortalRefreshes,
-    schedulePortalRefresh,
     dataSynced,
     connectionStatus 
   } = useFirestoreData();
   
-  const isActiveStaff = !!user && !isUserSuspended(profile, user);
+  const isActiveStaff = !!user && !isUserSuspended(profile, user, claimRole);
+  const isAdmin = isAdminUser(user, profile, claimRole);
+  const isLeadership = isLeadershipUser(user, profile, claimRole);
+  const isManager = isManagerUser(user, profile, claimRole);
+  const [clientToArchive, setClientToArchive] = useState<Client | null>(null);
+  const [bulkArchiveTargets, setBulkArchiveTargets] = useState<Client[] | null>(null);
   // Client portal links (نسخ رابط العميل) and the shared pages come from useFirestoreData above.
 
   // Client portal opened from a shared link: ?view=portal&token=<32 characters>
@@ -259,7 +289,6 @@ export default function App() {
   // Executive Report & Escalation Modal States
   const [isEscalationOpen, setIsEscalationOpen] = useState<boolean>(false);
   const [isExecutiveReportOpen, setIsExecutiveReportOpen] = useState<boolean>(false);
-  const [isSyncTasksConfirmOpen, setIsSyncTasksConfirmOpen] = useState<boolean>(false);
   
   // Register background notifications for SLA delays
   // dataSynced: only after the server's data arrived (not an old copy kept in the browser).
@@ -285,6 +314,7 @@ export default function App() {
   // System users mapping from Firestore users collection
   const [systemUsers, setSystemUsers] = useState<Record<string, string>>({});
   const [teamMembers, setTeamMembers] = useState<EscalationRecipient[]>([]);
+  const [existingUsersList, setExistingUsersList] = useState<TransferCandidateUser[]>([]);
 
   // Subscribe only once the user is signed in and active. This listener used to start on the
   // login screen, got rejected (not signed in yet) and was never retried, so the names map
@@ -293,48 +323,46 @@ export default function App() {
     if (!isActiveStaff) {
       setSystemUsers({});
       setTeamMembers([]);
+      setExistingUsersList([]);
       return;
     }
     const unsub = onSnapshot(query(collection(db, 'users')), (snapshot) => {
       const map: Record<string, string> = {};
       const members: EscalationRecipient[] = [];
+      const candidates: TransferCandidateUser[] = [];
       snapshot.forEach(docSnap => {
         const d = docSnap.data();
         if (d.name) {
           map[docSnap.id] = d.name;
         }
-        let role = String(d.role || '').toLowerCase();
-        if (role === 'manager' || role === 'account_manager') role = 'account_manager_head';
+        const role = mapLegacyRole(d.role);
         const isActive = !(
-          ['pending', 'suspended', 'disabled', 'stopped'].includes(role) ||
+          role === 'pending' ||
           ['pending', 'suspended', 'disabled', 'inactive'].includes(String(d.status || '').toLowerCase()) ||
           d.isSuspended === true || d.disabled === true || d.isActive === false
         );
         members.push({ id: docSnap.id, name: d.name || d.email || '', role, isActive });
+        candidates.push({
+          id: docSnap.id,
+          name: d.name || d.email || '',
+          email: d.email || '',
+          role,
+          rawRole: typeof d.role === 'string' ? d.role : undefined,
+          departments: Array.isArray(d.departments) ? d.departments.filter((x: unknown): x is string => typeof x === 'string') : [],
+          departmentAssignment: d.departmentAssignment || null,
+          isActive,
+          isSuspended: d.isSuspended === true,
+          disabled: d.disabled === true,
+        });
       });
       setSystemUsers(map);
       setTeamMembers(members);
+      setExistingUsersList(candidates);
     }, (err) => {
       console.error('Error fetching system users in App', err);
     });
     return () => unsub();
   }, [isActiveStaff]);
-
-  // Reading mode state
-  const [isReadingMode, setIsReadingMode] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('crm_reading_mode');
-      return saved !== null ? JSON.parse(saved) : false;
-    } catch (e) {
-      return false;
-    }
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('crm_reading_mode', JSON.stringify(isReadingMode));
-    } catch (e) {}
-  }, [isReadingMode]);
 
   // Sync dark mode class
   useEffect(() => {
@@ -354,7 +382,9 @@ export default function App() {
 
   // UI state
   const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<'dashboard' | 'operations' | 'reports' | 'archive' | 'activations' | 'users' | 'workload' | 'calendar' | 'focus' | 'sla' | 'portal'>('dashboard');
+  const [activeView, setActiveView] = useState<AppView>('dashboard');
+  const [homeSection, setHomeSection] = useState<'clients' | 'management'>('clients');
+  const [operationsSubMode, setOperationsSubMode] = useState<'kanban' | 'followup'>('kanban');
   const [portalClientId, setPortalClientId] = useState<string | null>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -371,7 +401,7 @@ export default function App() {
       if (params.get('view') === 'portal' && cId) {
         const cached = sessionStorage.getItem('portal_client_' + cId.trim());
         if (cached) {
-          return JSON.parse(cached);
+          return sanitizeClientForPortal(JSON.parse(cached));
         }
       }
     } catch {}
@@ -475,7 +505,6 @@ export default function App() {
   const [activationClientId, setActivationClientId] = useState<string>('');
   const [activationClientLocked, setActivationClientLocked] = useState(false);
   const [editingActivation, setEditingActivation] = useState<DailyActivation | null>(null);
-  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
 
   // Clear any previous sessionStorage/localStorage restrictions
   useEffect(() => {
@@ -487,11 +516,28 @@ export default function App() {
     }
   }, []);
 
-  const activeClientsList = useMemo(() => {
-    return clients.filter(c => !c.isArchived && c.caseStatus !== 'مكتمل' && !c.isLost);
-  }, [clients]);
+  // Phase 8: Data-selector-level department scoping (single source of truth).
+  const isDeptScopedUser = useMemo(() => isDepartmentScopedUser(profile), [profile]);
+  const isPendingDeptUser = useMemo(
+    () => isPendingOrUnassignedDepartmentUser(profile, clients),
+    [profile, clients]
+  );
 
-  // Compute Alerts across all clients
+  const scopedClients = useMemo(
+    () => filterClientsByDepartmentScope(clients, profile),
+    [clients, profile]
+  );
+
+  const scopedNotifications = useMemo(
+    () => filterNotificationsByDepartmentScope(notifications, profile, clients),
+    [notifications, profile, clients]
+  );
+
+  const activeClientsList = useMemo(() => {
+    return scopedClients.filter(c => !c.isArchived && c.caseStatus !== 'مكتمل' && !c.isLost);
+  }, [scopedClients]);
+
+  // Compute Alerts across all scoped active clients
   const alerts = useMemo(() => {
     return generateAlertsForClients(activeClientsList);
   }, [activeClientsList]);
@@ -508,7 +554,8 @@ export default function App() {
         setActiveView('portal');
         setPortalClientId(clientIdParam);
       } else if (viewParam === 'focus' || filterParam === 'overdue' || filterParam === 'today') {
-        setActiveView('focus');
+        setOperationsSubMode('followup');
+        setActiveView('operations');
         if (filterParam === 'overdue' || filterParam === 'today' || filterParam === 'soon') {
           setFocusInitialFilter(filterParam as any);
         }
@@ -526,15 +573,20 @@ export default function App() {
     const cId = rawCId ? rawCId.trim() : null;
 
     if ((view === 'portal' || activeView === 'portal') && cId) {
-      // 1. Check if client is already in the loaded clients list (by id or by code)
+      // 1. Check if client is already in the loaded clients list (staff preview only)
       const existing = clients.find(c => 
-        c.id === cId || 
-        (c.code && c.code.toLowerCase() === cId.toLowerCase())
+        !c.isDeleted && (
+          c.id === cId || 
+          (c.code && c.code.toLowerCase() === cId.toLowerCase())
+        )
       );
       if (existing) {
-        setStandalonePortalClient(existing);
+        const safePortalClient = sanitizeClientForPortal(existing, { preserveIdForStaffShare: true });
+        setStandalonePortalClient(safePortalClient);
         try {
-          sessionStorage.setItem('portal_client_' + cId, JSON.stringify(existing));
+          if (safePortalClient) {
+            sessionStorage.setItem('portal_client_' + cId, JSON.stringify(safePortalClient));
+          }
         } catch {}
         setPortalError(null);
         setPortalLoading(false);
@@ -553,7 +605,8 @@ export default function App() {
       }
       hasFetchedPortalRef.current = cId;
 
-      // 4. Otherwise fetch client and tasks directly from Firestore with 6-second safety timeout
+      // 4. Legacy ?view=portal&clientId=... lookup: fetch ONLY the single document by ID
+      //    (never scan collection('clients')!) and immediately strip all credentials/internal fields.
       const fetchClientDirectly = async () => {
         setPortalLoading(true);
         setPortalError(null);
@@ -563,57 +616,33 @@ export default function App() {
         );
 
         const fetchWork = async () => {
-          let clientData: Client | null = null;
-          let actualClientId = cId;
-
-          // A. Try fetching by document ID
           const clientRef = doc(db, 'clients', cId);
           const clientSnap = await getDoc(clientRef);
-          
-          if (clientSnap.exists()) {
-            clientData = { id: clientSnap.id, ...clientSnap.data() } as Client;
-            actualClientId = clientSnap.id;
-          } else {
-            // B. If not found by document ID, search by 'code' field
-            const codeQuery = query(collection(db, 'clients'), where('code', '==', cId));
-            const codeSnap = await getDocs(codeQuery);
-            if (!codeSnap.empty) {
-              const matchedDoc = codeSnap.docs[0];
-              clientData = { id: matchedDoc.id, ...matchedDoc.data() } as Client;
-              actualClientId = matchedDoc.id;
-            } else {
-              // C. Case-insensitive search across all clients in Firestore
-              const allSnap = await getDocs(collection(db, 'clients'));
-              const foundDoc = allSnap.docs.find(d => {
-                const dData = d.data();
-                return d.id.toLowerCase() === cId.toLowerCase() || 
-                       (dData.code && dData.code.toLowerCase() === cId.toLowerCase());
-              });
-              if (foundDoc) {
-                clientData = { id: foundDoc.id, ...foundDoc.data() } as Client;
-                actualClientId = foundDoc.id;
-              }
-            }
-          }
 
-          if (clientData) {
-            // Fetch tasks for the matched client
-            const tasksSnap = await getDocs(collection(db, 'clients', actualClientId, 'tasks'));
+          if (clientSnap.exists()) {
+            const rawClientData = { id: clientSnap.id, ...clientSnap.data() } as Client;
+            const tasksSnap = await getDocs(collection(db, 'clients', clientSnap.id, 'tasks'));
             const tasksList: TaskItem[] = [];
             tasksSnap.forEach(tDoc => {
               tasksList.push({ id: tDoc.id, ...tDoc.data() } as TaskItem);
             });
-            clientData.tasks = tasksList;
-            setStandalonePortalClient(clientData);
-            try {
-              sessionStorage.setItem('portal_client_' + cId, JSON.stringify(clientData));
-            } catch {}
-            setPortalError(null);
-          } else {
-            console.warn(`Portal client not found for id/code: ${cId}`);
-            setPortalError('عفواً، بيانات العميل غير متوفرة أو الرابط غير صحيح');
-            setStandalonePortalClient(null);
+            rawClientData.tasks = tasksList;
+
+            const safePortalClient = sanitizeClientForPortal(rawClientData, {
+              expectedClientId: clientSnap.id,
+            });
+            if (safePortalClient) {
+              setStandalonePortalClient(safePortalClient);
+              try {
+                sessionStorage.setItem('portal_client_' + cId, JSON.stringify(safePortalClient));
+              } catch {}
+              setPortalError(null);
+              return;
+            }
           }
+
+          setPortalError('عفواً، بيانات العميل غير متوفرة أو الرابط غير صحيح');
+          setStandalonePortalClient(null);
         };
 
         try {
@@ -623,13 +652,12 @@ export default function App() {
           if (err?.message === 'REQUEST_TIMEOUT') {
             setPortalError('استغرق جلب بيانات العميل وقتاً أطول من المتوقع. يرجى إعادة المحاولة.');
           } else {
-            setPortalError('عفواً، حدث خطأ أثناء تحميل بيانات العميل أو الرابط غير صحيح');
+            setPortalError('عفواً، بيانات العميل غير متوفرة أو الرابط غير صحيح');
           }
-          // If we had cached data in sessionStorage, restore it!
           try {
             const cached = sessionStorage.getItem('portal_client_' + cId);
             if (cached) {
-              setStandalonePortalClient(JSON.parse(cached));
+              setStandalonePortalClient(sanitizeClientForPortal(JSON.parse(cached)));
               setPortalError(null);
             } else {
               setStandalonePortalClient(null);
@@ -655,15 +683,15 @@ export default function App() {
     }
   }, [dataLoading, clients.length, dashboardConfig.enableTaskAlerts, alerts]);
 
-  // Find currently selected client object
+  // Find currently selected client object (enforced against department-scoped clients)
   const selectedClient = useMemo(() => {
     if (!selectedClientId) return null;
-    return clients.find(c => c.id === selectedClientId) || null;
-  }, [clients, selectedClientId]);
+    return scopedClients.find(c => c.id === selectedClientId) || null;
+  }, [scopedClients, selectedClientId]);
 
   // Filter clients for dashboard
   const filteredClients = useMemo(() => {
-    const filteredList = clients.filter(client => {
+    const filteredList = scopedClients.filter(client => {
       // Archive filter
       if (activeView === 'archive') {
         if (!client.isArchived && client.caseStatus !== 'مكتمل' && !client.isLost) return false;
@@ -671,16 +699,19 @@ export default function App() {
         if (client.isArchived || client.caseStatus === 'مكتمل' || client.isLost) return false;
       }
 
-      // Search text match
-      const q = searchQuery.toLowerCase().trim();
-      if (q) {
-        const matchesSearch = 
-          client.clientName.toLowerCase().includes(q) ||
-          (client.companyName && client.companyName.toLowerCase().includes(q)) ||
-          client.code.toLowerCase().includes(q) ||
-          client.clientNumber.includes(q) ||
-          client.groupName.toLowerCase().includes(q) ||
-          (client.contract && client.contract.toLowerCase().includes(q));
+      // Search text match (Arabic-aware & case-insensitive)
+      if (searchQuery.trim()) {
+        const matchesSearch = matchesArabicQuery(
+          searchQuery,
+          client.clientName,
+          client.companyName,
+          client.code,
+          client.clientNumber,
+          client.groupName,
+          client.contract,
+          client.assignedToName,
+          client.accountManager
+        );
 
         if (!matchesSearch) return false;
       }
@@ -754,7 +785,7 @@ export default function App() {
       
       return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
     });
-  }, [clients, searchQuery, filterState, customClientOrder, activeView]);
+  }, [scopedClients, searchQuery, filterState, customClientOrder, activeView]);
 
   // Memoized company groups
   const companyGroups = useMemo(() => {
@@ -770,6 +801,30 @@ export default function App() {
     }));
   }, [filteredClients]);
 
+  const activeDashboardFilterCount = useMemo(() => {
+    let count = 0;
+    if (searchQuery.trim()) count++;
+    if (filterState.company) count++;
+    if (filterState.contract) count++;
+    if (filterState.status) count++;
+    if (filterState.delayFilter && filterState.delayFilter !== 'all') count++;
+    if (filterState.assignedEmployee) count++;
+    return count;
+  }, [searchQuery, filterState]);
+
+  const ownClientIds = useMemo(() => {
+    if (!user?.uid) return [];
+    const myName = (profile?.name || user.displayName || '').trim().toLowerCase();
+    return clients
+      .filter((c) => c.createdBy === user.uid || (myName && (c.ownerName || '').trim().toLowerCase() === myName))
+      .map((c) => c.id);
+  }, [clients, user?.uid, user?.displayName, profile?.name]);
+
+  const clientToDeleteObj = useMemo(
+    () => (clientToDelete ? clients.find((c) => c.id === clientToDelete) || null : null),
+    [clientToDelete, clients]
+  );
+
   // Memoized handlers using useCallback
   const handleSelectClient = useCallback((id: string) => {
     setSelectedClientId(id);
@@ -780,8 +835,12 @@ export default function App() {
   }, []);
 
   const handleSetClientToDelete = useCallback((id: string) => {
+    if (!isAdmin) {
+      toast.error('حذف العميل متاح لمدير النظام (Admin) فقط.', { id: 'admin-only-delete' });
+      return;
+    }
     setClientToDelete(id);
-  }, []);
+  }, [isAdmin]);
 
   const handleCloseDeleteConfirm = useCallback(() => {
     setClientToDelete(null);
@@ -794,10 +853,6 @@ export default function App() {
     }
   }, [clientToDelete, deleteClient]);
 
-  const handleToggleReadingMode = useCallback(() => {
-    setIsReadingMode(prev => !prev);
-  }, []);
-
   const handleOpenAddTask = useCallback((id: string) => {
     setAddTaskClientId(id);
     setIsAddTaskOpen(true);
@@ -808,28 +863,40 @@ export default function App() {
   }, []);
 
   const handleEditClient = useCallback((client: Client) => {
+    if (!isManager) {
+      toast.error('تعديل بيانات العقد والعميل متاح للإدارة ومديري الحسابات ورؤساء الأقسام فقط.');
+      return;
+    }
     setEditingClient(client);
-  }, []);
+  }, [isManager]);
 
   const handleCloseEditClient = useCallback(() => {
     setEditingClient(null);
   }, []);
 
-  const handleArchiveToggle = useCallback(async (client: Client) => {
-    // A client is "in the archive" when it is archived, completed or lost (same rule as the views).
+  // Open confirmation dialog before archiving or restoring a client
+  const handleArchiveToggle = useCallback((client: Client) => {
+    if (!isManager) {
+      toast.error('أرشفة العميل متاحة للإدارة ومديري الحسابات ورؤساء الأقسام فقط.');
+      return;
+    }
+    setClientToArchive(client);
+  }, [isManager]);
+
+  const handleConfirmArchiveToggle = useCallback(async () => {
+    if (!clientToArchive) return;
+    const client = clientToArchive;
     const isInArchive = !!client.isArchived || client.caseStatus === 'مكتمل' || !!client.isLost;
-    // Restoring must also clear the completed / lost state, otherwise the client stays in the
-    // archive while the app says it was restored.
-    // Only the archive-related fields are sent (a full copy would overwrite a colleague's recent edits).
     const ok = await updateClient(
       isInArchive
         ? { id: client.id, isArchived: false, isLost: false, ...(client.caseStatus === 'مكتمل' ? { caseStatus: 'نشط' as const } : {}) }
         : { id: client.id, isArchived: true }
     );
     if (ok) {
-      toast.success(isInArchive ? 'تم استعادة العميل بنجاح' : 'تم أرشفة العميل بنجاح');
+      toast.success(isInArchive ? `تم استعادة العميل "${client.clientName}" بنجاح` : `تم أرشفة العميل "${client.clientName}" بنجاح`);
     }
-  }, [updateClient]);
+    setClientToArchive(null);
+  }, [clientToArchive, updateClient]);
 
   // Receives only the fields that changed (plus id). Returns false when the save failed, so the
   // screens do not say "saved".
@@ -871,46 +938,6 @@ export default function App() {
     setEditingActivation(null);
   }, []);
 
-  // Emergency Recovery State & Handlers
-  const [isRecoveryModalOpen, setIsRecoveryModalOpen] = useState(false);
-  const [isRecovering, setIsRecovering] = useState(false);
-  const [recoveryReport, setRecoveryReport] = useState<EmergencyRecoveryReport | null>(null);
-
-  const handleStartEmergencyRecovery = useCallback(async () => {
-    setIsRecovering(true);
-    try {
-      const report = await recoverCompletedTasksFromActivities();
-      setRecoveryReport(report);
-      // The recovery writes to the database directly: update the shared pages of those clients
-      // once the restored tasks have reached this page.
-      const recoveredIds = [...new Set((report.restoredDetails || []).map(d => d.clientId))];
-      if (recoveredIds.length > 0) setTimeout(() => recoveredIds.forEach(schedulePortalRefresh), 2000);
-      if (report.success) {
-        if (report.tasksRestored > 0) {
-          toast.success(`تم استرجاع ${report.tasksRestored} مهمة مكتملة بنجاح من سجل النشاطات!`);
-        } else {
-          toast('تم فحص السجلات: لم يتم العثور على مهام مفقودة لاسترجاعها', { icon: 'ℹ️' });
-        }
-      } else {
-        toast.error('حدث خطأ أثناء فحص السجلات: ' + (report.error || ''));
-      }
-    } catch (err: any) {
-      console.error('Recovery error:', err);
-      toast.error('حدث خطأ غير متوقع أثناء استرجاع المهام');
-    } finally {
-      setIsRecovering(false);
-    }
-  }, [schedulePortalRefresh]);
-
-  const handleOpenRecoveryModal = useCallback(() => {
-    setRecoveryReport(null);
-    setIsRecoveryModalOpen(true);
-  }, []);
-
-  const handleCloseRecoveryModal = useCallback(() => {
-    setIsRecoveryModalOpen(false);
-  }, []);
-
   const handleSaveActivation = useCallback(async (targetClientId: string, activationOrList: DailyActivation | DailyActivation[]) => {
     const items = Array.isArray(activationOrList) ? activationOrList : [activationOrList];
     for (const item of items) {
@@ -933,6 +960,7 @@ export default function App() {
         window.history.pushState({}, '', url.toString());
       }
     } catch {}
+    setHomeSection('clients');
     setActiveView('dashboard');
   }, []);
 
@@ -986,7 +1014,8 @@ export default function App() {
     setShowTaskAlertModal(false);
     setSelectedClientId(null);
     setFocusInitialFilter('overdue');
-    setActiveView('focus');
+    setOperationsSubMode('followup');
+    setActiveView('operations');
     try {
       const url = new URL(window.location.href);
       url.searchParams.set('view', 'focus');
@@ -1002,7 +1031,8 @@ export default function App() {
     setShowTaskAlertModal(false);
     setSelectedClientId(null);
     setFocusInitialFilter('today');
-    setActiveView('focus');
+    setOperationsSubMode('followup');
+    setActiveView('operations');
     try {
       const url = new URL(window.location.href);
       url.searchParams.set('view', 'focus');
@@ -1022,8 +1052,12 @@ export default function App() {
   }, []);
 
   const handleOpenAddClient = useCallback(() => {
+    if (!isManager) {
+      toast.error('إضافة عميل جديد متاحة لمدير النظام ومدير الحسابات ورئيس القسم فقط.');
+      return;
+    }
     setIsAddClientOpen(true);
-  }, []);
+  }, [isManager]);
 
   const handleCloseAddClient = useCallback(() => {
     setIsAddClientOpen(false);
@@ -1033,7 +1067,7 @@ export default function App() {
     const validation = checkClientDuplication(newClient, clients);
 
     if (validation.isDuplicate && validation.errorMessage) {
-      alert(validation.errorMessage);
+      toast.error(validation.errorMessage);
       return false;
     }
 
@@ -1048,17 +1082,12 @@ export default function App() {
     });
   }, [addClient, user, profile, clients]);
 
-  const handleResetData = useCallback(() => {
-    setIsResetConfirmOpen(true);
-  }, []);
-
-  const handleCloseResetConfirm = useCallback(() => {
-    setIsResetConfirmOpen(false);
-  }, []);
-
-  const handleViewChange = useCallback((view: any) => {
-    if (view !== 'focus') {
+  const handleViewChange = useCallback((view: AppView) => {
+    if (view !== 'operations') {
       setFocusInitialFilter('all');
+      setOperationsSubMode('kanban');
+    } else {
+      setOperationsSubMode('kanban');
     }
     if (view !== 'portal') {
       setPortalClientId(null);
@@ -1070,6 +1099,9 @@ export default function App() {
           window.history.pushState({}, '', url.toString());
         }
       } catch {}
+    }
+    if (view === 'dashboard') {
+      setHomeSection('clients');
     }
     setActiveView(view);
   }, []);
@@ -1088,10 +1120,10 @@ export default function App() {
 
   const handleClearFilters = useCallback(() => {
     setSearchQuery('');
-    setFilterState({ search: '', company: '', contract: '', status: '', delayFilter: 'all' });
+    setFilterState({ search: '', company: '', contract: '', status: '', delayFilter: 'all', assignedEmployee: '' });
   }, []);
 
-  const handleBulkArchive = useCallback(async () => {
+  const handleBulkArchive = useCallback(() => {
     const oneMonthAgo = new Date();
     oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 1);
     const oneMonthAgoStr = oneMonthAgo.toISOString().split('T')[0];
@@ -1102,24 +1134,29 @@ export default function App() {
       toast.success('لا يوجد عملاء انتهت عقودهم منذ أكثر من شهر.');
       return;
     }
-    
-    if (!window.confirm(`هل أنت متأكد من أرشفة عدد ${clientsToArchive.length} من العملاء؟`)) return;
-    
+
+    setBulkArchiveTargets(clientsToArchive);
+  }, [clients]);
+
+  const handleConfirmBulkArchive = useCallback(async () => {
+    if (!bulkArchiveTargets || bulkArchiveTargets.length === 0) return;
     try {
       let failed = 0;
-      for (const c of clientsToArchive) {
+      for (const c of bulkArchiveTargets) {
         const ok = await updateClient({ id: c.id, isArchived: true });
         if (!ok) failed++;
       }
       if (failed > 0) {
-        toast.error(`تعذّرت أرشفة ${failed} من ${clientsToArchive.length} عميل، حاول مرة أخرى.`);
+        toast.error(`تعذر الحفظ لعدد ${failed} من ${bulkArchiveTargets.length} عميل، حاول مرة أخرى`);
         return;
       }
-      toast.success(`تمت الأرشفة بنجاح.`);
-    } catch(err) {
-      toast.error('حدث خطأ أثناء الأرشفة');
+      toast.success(`تمت أرشفة ${bulkArchiveTargets.length} عميل بنجاح`);
+    } catch {
+      toast.error('تعذر الحفظ، حاول مرة أخرى');
+    } finally {
+      setBulkArchiveTargets(null);
     }
-  }, [clients, updateClient]);
+  }, [bulkArchiveTargets, updateClient]);
 
   // Drag and drop handlers
   const handleDragStart = useCallback((e: React.DragEvent, id: string) => {
@@ -1167,92 +1204,6 @@ export default function App() {
     setDragOverClientId(null);
   }, [draggedClientId, filteredClients]);
 
-  // CSV Export
-  const handleExportCSV = useCallback(() => {
-    const headers = ['الكود', 'اسم العميل', 'رقم الجوال', 'نوع العقد', 'الحالة', 'تاريخ البداية', 'تاريخ النهاية', 'إجمالي التاسكات', 'المكتمل', 'المتأخر'];
-    
-    const rows = clients.map(c => {
-      const stats = calculateClientProgress(c);
-      return [
-        `"${c.code}"`,
-        `"${c.clientName}"`,
-        `"${c.clientNumber}"`,
-        `"${c.contract}"`,
-        `"${c.caseStatus}"`,
-        `"${c.startDate}"`,
-        `"${c.endDate}"`,
-        stats.totalTasks,
-        stats.completedTasks,
-        stats.delayedTasks
-      ].join(',');
-    });
-
-    const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `تقرير_متابعة_العملاء_${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  }, [clients]);
-
-  const handleImportCSV = useCallback(() => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.csv';
-    input.onchange = (e: any) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        const text = event.target?.result as string;
-        if (!text) return;
-        
-        let cleanText = text;
-        if (cleanText.charCodeAt(0) === 0xFEFF) {
-          cleanText = cleanText.substring(1);
-        }
-        
-        const lines = cleanText.split('\n').filter(line => line.trim() !== '');
-        if (lines.length <= 1) {
-          alert('الملف فارغ أو لا يحتوي على بيانات صحيحة');
-          return;
-        }
-        
-        let importedCount = 0;
-        for (let i = 1; i < lines.length; i++) {
-          const row = lines[i].split(',').map(item => item.replace(/(^"|"$)/g, '').trim());
-          if (row.length < 2) continue;
-          
-          const newClient: Client = {
-            id: 'cli_' + Date.now() + '_' + i,
-            code: row[0] || `C${Date.now()}`,
-            clientName: row[1] || 'عميل جديد',
-            clientNumber: row[2] || '',
-            groupName: row[1] || '',
-            contract: row[3] || 'فل باكدج',
-            caseStatus: (row[4] as any) || 'جديد',
-            startDate: row[5] || new Date().toISOString().split('T')[0],
-            endDate: row[6] || new Date(new Date().setMonth(new Date().getMonth() + 3)).toISOString().split('T')[0],
-            durationMonths: 3,
-            tasks: [],
-            createdAt: new Date().toISOString(),
-            createdBy: user?.uid || 'local'
-          };
-          
-          await addClient(newClient);
-          importedCount++;
-        }
-        
-        alert(`تم استيراد ${importedCount} عميل بنجاح`);
-      };
-      reader.readAsText(file);
-    };
-    input.click();
-  }, [addClient, user]);
-
   const upcomingDisplayTasks = useMemo(() => {
     return alerts.filter(a => a.alertType === 'due_soon').map(a => ({
       id: a.id,
@@ -1281,35 +1232,42 @@ export default function App() {
   const dueTodayAlertsCount = useMemo(() => alerts.filter(a => a.alertType === 'due_today').length, [alerts]);
 
   const renderBreadcrumbs = () => {
+    const isHomeManagement = !selectedClient && activeView === 'dashboard' && homeSection === 'management' && isAdmin;
     const breadcrumbs = [
-      { label: 'الرئيسية', onClick: () => { handleBackFromDetail(); handleBackToDashboard(); }, isLast: !selectedClient && activeView === 'dashboard' }
+      {
+        label: 'الرئيسية',
+        onClick: () => { handleBackFromDetail(); handleBackToDashboard(); },
+        isLast: !selectedClient && activeView === 'dashboard' && !isHomeManagement,
+      }
     ];
 
     if (selectedClient) {
       if (activeView === 'archive') {
         breadcrumbs.push({ label: 'أرشيف العملاء', onClick: handleBackFromDetail, isLast: false });
+      } else if (activeView === 'dashboard' && homeSection === 'management' && isAdmin) {
+        breadcrumbs.push({ label: 'إدارة العملاء', onClick: handleBackFromDetail, isLast: false });
       }
       breadcrumbs.push({ label: selectedClient.clientName, onClick: undefined, isLast: true });
+    } else if (isHomeManagement) {
+      breadcrumbs.push({ label: 'إدارة العملاء', onClick: undefined, isLast: true });
     } else if (activeView === 'activations') {
-      breadcrumbs.push({ label: 'المتابعة والتفعيلات اليومية', onClick: undefined, isLast: true });
+      breadcrumbs.push({ label: 'التفعيلات اليومية', onClick: undefined, isLast: true });
     } else if (activeView === 'reports') {
-      breadcrumbs.push({ label: 'التقارير والإحصائيات الشهرية', onClick: undefined, isLast: true });
+      breadcrumbs.push({ label: 'التقارير ومؤشرات الأداء', onClick: undefined, isLast: true });
     } else if (activeView === 'calendar') {
-      breadcrumbs.push({ label: 'تقويم وتسليمات المهام', onClick: undefined, isLast: true });
-    } else if (activeView === 'focus') {
-      breadcrumbs.push({ label: 'نمط التركيز اليومي', onClick: undefined, isLast: true });
+      breadcrumbs.push({ label: 'التقويم وتسليمات المهام', onClick: undefined, isLast: true });
     } else if (activeView === 'users') {
-      breadcrumbs.push({ label: 'المستخدمين', onClick: undefined, isLast: true });
+      breadcrumbs.push({ label: 'المستخدمين والصلاحيات', onClick: undefined, isLast: true });
     } else if (activeView === 'operations') {
-      breadcrumbs.push({ label: 'الأوبريشن (العمليات)', onClick: undefined, isLast: true });
-    } else if (activeView === 'workload') {
-      breadcrumbs.push({ label: 'مراقبة حِمل الفريق (Workload)', onClick: undefined, isLast: true });
+      breadcrumbs.push({ label: 'الأوبريشن والمتابعة', onClick: undefined, isLast: true });
     } else if (activeView === 'archive') {
-      breadcrumbs.push({ label: 'أرشيف العملاء', onClick: undefined, isLast: true });
-    } else if (activeView === 'sla') {
-      breadcrumbs.push({ label: 'مؤشرات الأداء والـ SLA', onClick: undefined, isLast: true });
+      breadcrumbs.push({ label: 'الأرشيف', onClick: undefined, isLast: true });
     } else if (activeView === 'portal') {
       breadcrumbs.push({ label: 'بوابة العميل (Client Portal)', onClick: undefined, isLast: true });
+    } else if (activeView === 'audit') {
+      breadcrumbs.push({ label: 'سجل التدقيق (Audit Log)', onClick: undefined, isLast: true });
+    } else if (activeView === 'exports') {
+      breadcrumbs.push({ label: 'مركز التصدير والنسخ الاحتياطي', onClick: undefined, isLast: true });
     }
 
     return (
@@ -1374,7 +1332,8 @@ export default function App() {
           </div>
         );
       }
-      const clientForPortal = standalonePortalClient || (portalClientId ? clients.find(c => c.id === portalClientId || c.code === portalClientId) : null);
+      const rawPortalClient = standalonePortalClient || (portalClientId ? clients.find(c => c.id === portalClientId || c.code === portalClientId) : null);
+      const clientForPortal = sanitizeClientForPortal(rawPortalClient);
       if (clientForPortal) {
         return <ClientPortalView client={clientForPortal} isStaffLoggedIn={false} />;
       }
@@ -1392,7 +1351,7 @@ export default function App() {
 
   // ACCESS GATE: Strict verification of user status immediately after profile loads
   // Prevent suspended, disabled, or pending accounts from accessing the dashboard view
-  if (isUserSuspended(profile, user)) {
+  if (isUserSuspended(profile, user, claimRole)) {
     return (
       <SuspendedUserScreen 
         user={user} 
@@ -1404,53 +1363,62 @@ export default function App() {
 
   return (
     <PortalLinkProvider value={getPortalLink}>
-      <div className="min-h-screen bg-[var(--bg)] text-slate-900 dark:text-slate-100 font-sans transition-colors duration-200 print:min-h-0 print:h-auto print:overflow-visible print:bg-white print:text-black flex flex-col">
+      <div className="min-h-screen overflow-x-hidden bg-[var(--bg)] text-slate-900 dark:text-slate-100 font-sans transition-colors duration-200 print:min-h-0 print:h-auto print:overflow-visible print:bg-white print:text-black flex flex-col">
       <Toaster position="top-left" reverseOrder={false} toastOptions={{ style: { direction: 'rtl' } }} />
       {/* App Top Navigation Bar */}
       <AppHeader
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         alerts={alerts}
-        notifications={notifications}
+        notifications={scopedNotifications}
         onOpenAlerts={handleOpenAlertsDrawer}
         onOpenAddClient={handleOpenAddClient}
         onOpenAddActivation={handleOpenAddActivationHeader}
-        onResetData={handleResetData}
-        onExportCSV={handleExportCSV}
-        onImportCSV={handleImportCSV}
         selectedClientId={selectedClientId}
         onBackToDashboard={handleBackFromDetail}
         activeView={activeView}
         onViewChange={handleViewChange}
         isDarkMode={isDarkMode}
         onToggleDarkMode={toggleDarkMode}
-        isReadingMode={isReadingMode}
-        onToggleReadingMode={handleToggleReadingMode}
         onLogout={handleLogout}
-        userRole={profile?.role}
-        onEmergencyRecovery={handleOpenRecoveryModal}
+        userRole={effectiveRole}
         connectionStatus={connectionStatus}
         onOpenEscalation={() => setIsEscalationOpen(true)}
-        onOpenExecutiveReport={() => setIsExecutiveReportOpen(true)}
-        onSyncTasksMatrix={(profile?.role === 'admin' || profile?.role === 'account_manager_head' || profile?.role === 'manager') ? () => setIsSyncTasksConfirmOpen(true) : undefined}
       />
 
       {/* Main Page Body Container */}
-      <main className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-6 print:w-full print:max-w-none print:p-0 print:m-0 print:overflow-visible flex-1 w-full">
+      <main className="max-w-[1600px] mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 print:w-full print:max-w-none print:p-0 print:m-0 print:overflow-visible flex-1 w-full min-w-0">
         
         {renderBreadcrumbs()}
 
         <AppPageTransition viewKey={selectedClient ? `client-${selectedClient.id}` : activeView}>
         {dataLoading ? (
-          <div className="flex justify-center items-center py-20">
-            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600"></div>
-          </div>
+          selectedClientId ? (
+            <ClientDetailSkeleton />
+          ) : activeView === 'operations' ? (
+            <KanbanBoardSkeleton />
+          ) : activeView === 'calendar' ? (
+            <CalendarSkeleton />
+          ) : activeView === 'reports' ? (
+            <ReportsSkeleton />
+          ) : activeView === 'users' || activeView === 'audit' ? (
+            <TableSkeleton rows={6} columns={5} />
+          ) : (
+            <DashboardSkeleton />
+          )
         ) : (
           <Suspense fallback={
-            <div className="p-12 text-center flex flex-col items-center justify-center gap-3">
-              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600"></div>
-              <span className="text-sm font-bold text-[var(--text-muted)] animate-pulse">جاري التحميل...</span>
-            </div>
+            selectedClient ? (
+              <ClientDetailSkeleton />
+            ) : activeView === 'operations' ? (
+              <KanbanBoardSkeleton />
+            ) : activeView === 'calendar' ? (
+              <CalendarSkeleton />
+            ) : activeView === 'reports' ? (
+              <ReportsSkeleton />
+            ) : (
+              <TableSkeleton rows={6} columns={5} />
+            )
           }>
             {selectedClient ? (
               <ClientDetailPage
@@ -1461,30 +1429,40 @@ export default function App() {
                 onDeleteTask={deleteTask}
                 onReorderTasks={reorderTasks}
                 onSyncClientTasks={syncSingleClientTasks}
-                onClearClientTasks={profile?.role === 'admin' ? clearClientTasks : undefined}
+                onClearClientTasks={isAdmin ? clearClientTasks : undefined}
                 onDeleteActivation={handleDeleteActivationCallback}
                 onDeleteClient={deleteClient}
                 onOpenAddTask={handleOpenAddTask}
+                onAddTask={handleAddTask}
                 onOpenEditClient={handleEditClient}
                 onOpenAddActivation={handleOpenAddActivation}
-                isReadingMode={isReadingMode}
-                onToggleReadingMode={handleToggleReadingMode}
+                isReadingMode={false}
                 dashboardConfig={dashboardConfig}
               />
             ) : activeView === 'operations' ? (
               <OperationsTab 
                 clients={activeClientsList}
                 onSelectClient={handleSelectClient}
+                onUpdateTask={updateTask}
+                onCompleteTask={handleCompleteTaskCallback}
+                onDeleteTask={deleteTask}
+                usersMap={systemUsers}
+                loading={dataLoading}
+                initialSubMode={operationsSubMode}
+                focusInitialFilter={focusInitialFilter}
               />
             ) : activeView === 'archive' ? (
               <ArchiveTab
-                clients={clients}
+                clients={scopedClients}
+                deletedClients={isAdmin ? deletedClients : []}
+                onRestoreDeletedClient={restoreClient}
                 searchQuery={searchQuery}
+                onClearSearch={() => setSearchQuery('')}
                 filterState={filterState}
                 onSelectClient={handleSelectClient}
-                onEditClient={handleEditClient}
-                onDeleteClient={handleSetClientToDelete}
-                onArchiveToggle={handleArchiveToggle}
+                onEditClient={isManager ? handleEditClient : undefined}
+                onDeleteClient={isAdmin ? handleSetClientToDelete : undefined}
+                onArchiveToggle={isManager ? handleArchiveToggle : undefined}
                 onAddTask={handleOpenAddTask}
                 dashboardConfig={dashboardConfig}
                 setDashboardConfig={setDashboardConfig}
@@ -1498,88 +1476,120 @@ export default function App() {
                 onBackToDashboard={handleBackToDashboard}
                 onDeleteActivation={handleDeleteActivationCallback}
               />
-            ) : activeView === 'focus' ? (
-              <FocusView
-                clients={activeClientsList}
-                onSelectClient={handleSelectClient}
-                onCompleteTask={handleCompleteTaskCallback}
-                initialFilter={focusInitialFilter}
-              />
             ) : activeView === 'reports' ? (
-              <MonthlyReportsView
-                clients={activeClientsList}
+              <ReportsHubView
+                activeClients={activeClientsList}
+                scopedClients={scopedClients}
+                teamMembers={teamMembers}
+                usersMap={systemUsers}
                 onSelectClient={handleSelectClient}
+                onOpenExecutiveReport={() => setIsExecutiveReportOpen(true)}
+                loading={dataLoading}
               />
             ) : activeView === 'calendar' ? (
               <CalendarView 
                 clients={activeClientsList}
                 onSelectClient={handleSelectClient}
               />
-            ) : activeView === 'users' ? (
+            ) : activeView === 'users' && isAdmin ? (
               <UsersView 
                 clients={activeClientsList}
                 onSelectClient={handleSelectClient}
               />
-            ) : activeView === 'workload' ? (
-              <WorkloadDashboardView 
-                clients={activeClientsList}
-                onSelectClient={handleSelectClient}
+            ) : activeView === 'audit' && isAdmin ? (
+              <AuditLogView
+                clients={clients}
+                allClients={allClients}
               />
-            ) : activeView === 'sla' && (profile?.role === 'admin' || profile?.role === 'account_manager_head' || profile?.role === 'manager') ? (
-              <SlaDashboardView
-                clients={activeClientsList}
-                onSelectClient={handleSelectClient}
+            ) : activeView === 'exports' ? (
+              <ExportCenterView
+                clients={scopedClients}
+                allClients={isAdmin ? allClients : scopedClients}
               />
             ) : activeView === 'portal' ? (
               portalLoading ? (
-                <div className="p-16 text-center flex flex-col items-center justify-center gap-3">
-                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-[#593BFE]"></div>
-                  <span className="text-xs font-bold text-slate-500">جاري فتح بوابة العميل...</span>
-                </div>
-              ) : (
-                <ClientPortalView
-                  client={(portalClientId ? clients.find(c => c.id === portalClientId || c.code === portalClientId) : null) || standalonePortalClient}
-                  errorMessage={portalError || (!((portalClientId ? clients.find(c => c.id === portalClientId || c.code === portalClientId) : null) || standalonePortalClient) ? 'عفواً، بيانات العميل غير متوفرة أو الرابط غير صحيح' : null)}
-                  onBackToApp={handleBackToDashboard}
-                  isStaffLoggedIn={true}
-                />
-              )
+                <ClientDetailSkeleton />
+              ) : (() => {
+                const rawStaffPreviewClient =
+                  (portalClientId ? clients.find(c => c.id === portalClientId || c.code === portalClientId) : null) ||
+                  standalonePortalClient;
+                const safeStaffPreviewClient = sanitizeClientForPortal(rawStaffPreviewClient, {
+                  preserveIdForStaffShare: true,
+                });
+                return (
+                  <ClientPortalView
+                    client={safeStaffPreviewClient}
+                    errorMessage={portalError || (!safeStaffPreviewClient ? 'عفواً، بيانات العميل غير متوفرة أو الرابط غير صحيح' : null)}
+                    onBackToApp={handleBackToDashboard}
+                    isStaffLoggedIn={true}
+                  />
+                );
+              })()
             ) : (
           <div>
-            {!isReadingMode && (
-              <StatsOverview
-                clients={activeClientsList}
-                filterState={filterState}
-                onFilterChange={handleStatsFilterChange}
-                config={dashboardConfig}
-                onOpenCustomizer={handleOpenCustomizer}
-                onOpenUpcomingTasks={handleOpenUpcomingTasksModal}
-                onOpenDelayedTasks={handleOpenDelayedTasksModal}
-                onSelectClient={handleSelectClient}
-              />
-            )}
+            <StatsOverview
+              clients={activeClientsList}
+              filterState={filterState}
+              onFilterChange={handleStatsFilterChange}
+              config={dashboardConfig}
+              onOpenCustomizer={handleOpenCustomizer}
+              onOpenUpcomingTasks={handleOpenUpcomingTasksModal}
+              onOpenDelayedTasks={handleOpenDelayedTasksModal}
+              onSelectClient={handleSelectClient}
+              activeFilterCount={activeDashboardFilterCount}
+              onClearFilters={handleClearFilters}
+            />
 
             <div className="space-y-6 mt-8">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
-                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                  <span>قائمة العملاء</span>
-                  <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-200 dark:bg-slate-800 text-[var(--text)] font-bold">
-                    {filteredClients.length}
-                  </span>
-                </h2>
+                <div className="flex items-center gap-3 flex-wrap">
+                  <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <span>{isAdmin && homeSection === 'management' ? 'إدارة العملاء' : 'قائمة العملاء'}</span>
+                    <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-200 dark:bg-slate-800 text-[var(--text)] font-bold">
+                      {isAdmin && homeSection === 'management' ? clients.length : filteredClients.length}
+                    </span>
+                  </h2>
 
-                <div className="flex items-center justify-between sm:justify-end gap-2.5 sm:gap-4 w-full sm:w-auto print:hidden">
-                  {(profile?.role === 'admin' || profile?.role === 'account_manager_head' || profile?.role === 'manager') && (
-                    <button
-                      onClick={() => setIsEscalationOpen(true)}
-                      className="text-xs font-bold bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 dark:bg-rose-500/20 dark:text-rose-300 dark:hover:bg-rose-500/30 border border-rose-300/60 dark:border-rose-700/60 px-3 py-2 sm:py-1.5 rounded-xl flex items-center gap-1.5 transition-all min-h-[38px] active:scale-95 shadow-xs"
-                      title="نظام وتنبيهات التصعيد الآلي للمهام المتأخرة"
+                  {isAdmin && (
+                    <div
+                      className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800/80 p-1 print:hidden"
+                      role="tablist"
+                      aria-label="أقسام الرئيسية"
                     >
-                      <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-                      <span>مركز التصعيد الآلي</span>
-                    </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={homeSection === 'clients'}
+                        onClick={() => setHomeSection('clients')}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          homeSection === 'clients'
+                            ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-300 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        قائمة العملاء
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={homeSection === 'management'}
+                        onClick={() => setHomeSection('management')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          homeSection === 'management'
+                            ? 'bg-indigo-600 text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                        <span>إدارة العملاء</span>
+                      </button>
+                    </div>
                   )}
-                  {(profile?.role === 'admin' || profile?.role === 'manager') && (
+                </div>
+
+                {!(isAdmin && homeSection === 'management') && (
+                <div className="flex items-center justify-between sm:justify-end gap-2.5 sm:gap-4 w-full sm:w-auto print:hidden">
+                  {isLeadership && (
                     <button
                       onClick={handleBulkArchive}
                       className="text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700 px-3 py-2 sm:py-1.5 rounded-xl flex items-center gap-1.5 transition-all min-h-[38px] active:scale-95 shadow-xs"
@@ -1612,48 +1622,58 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                )}
               </div>
 
-              {clients.length === 0 ? (
+              {isAdmin && homeSection === 'management' ? (
+                <ClientManagementSection
+                  clients={clients}
+                  existingUsers={existingUsersList}
+                  usersMap={systemUsers}
+                  onSelectClient={handleSelectClient}
+                  onUpdateClient={handleUpdateClient}
+                  onBackToClientsList={() => setHomeSection('clients')}
+                />
+              ) : isPendingDeptUser ? (
+                <EmptyStateCard
+                  title={WAITING_APPROVAL_EMPTY_STATE_AR}
+                  description="لم يعتمد المدير (أحمد) صلاحية قسمك والعملاء المخصّصين لك بعد. بمجرد الاعتماد ستظهر مهام وعملاء قسمك هنا تلقائياً."
+                />
+              ) : isDeptScopedUser && scopedClients.length === 0 ? (
+                <EmptyStateCard
+                  title="لا توجد بيانات متاحة ضمن نطاق قسمك"
+                  description="لا يوجد عملاء مخصّصون لقسمك حالياً. تواصل مع المدير لإضافة العملاء المخصّصين لك."
+                />
+              ) : scopedClients.length === 0 ? (
                 <div className="text-center py-16 bg-[var(--surface)] rounded-2xl border border-dashed border-[var(--border)] p-8 shadow-xs">
                   <div className="w-16 h-16 bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 rounded-full flex items-center justify-center mx-auto mb-4">
                     <Database className="w-8 h-8" />
                   </div>
                   <h3 className="text-lg font-bold text-[var(--text)]">مرحباً بك في المنصة</h3>
                   <p className="text-sm text-[var(--text-muted)] mt-2 max-w-sm mx-auto">
-                    يبدو أن حسابك لا يحتوي على أي بيانات. يمكنك البدء بإضافة عميل جديد أو تحميل بيانات افتراضية نموذجية لتجربة المنصة.
+                    {isManager
+                      ? 'لا يوجد عملاء مسجلون حالياً. يمكنك البدء بإضافة أول عميل جديد.'
+                      : 'لا يوجد عملاء مسندون إليك حالياً. تواصل مع مدير الحساب أو مدير النظام لتعيين العملاء المخصّصين لك.'}
                   </p>
-                  <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-                    <button
-                      onClick={handleOpenAddClient}
-                      className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm rounded-xl transition-colors shadow-sm"
-                    >
-                      إضافة عميل جديد
-                    </button>
-                    <button
-                      onClick={seedInitialData}
-                      className="px-5 py-2.5 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-sm rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors border border-slate-200 dark:border-slate-700 shadow-sm"
-                    >
-                      تحميل بيانات تجريبية
-                    </button>
-                  </div>
+                  {isManager && (
+                    <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                      <button
+                        onClick={handleOpenAddClient}
+                        className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm rounded-xl transition-colors shadow-sm"
+                      >
+                        إضافة عميل جديد
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : filteredClients.length === 0 ? (
-                <div className="text-center py-16 bg-[var(--surface)] rounded-2xl border border-dashed border-[var(--border)] p-8 shadow-xs">
-                  <div className="w-12 h-12 bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 rounded-full flex items-center justify-center mx-auto mb-3">
-                    <Users className="w-6 h-6" />
-                  </div>
-                  <h3 className="text-sm font-bold text-[var(--text)]">لم يتم العثور على عملاء</h3>
-                  <p className="text-xs text-[var(--text-muted)] mt-1 max-w-sm mx-auto">
-                    جرب تغيير كلمات البحث أو مسح تصفية الفلاتر لإظهار كافة العملاء، أو قم بإضافة عميل جديد.
-                  </p>
-                  <button
-                    onClick={handleClearFilters}
-                    className="mt-4 px-4 py-2 bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 font-bold text-xs rounded-xl hover:bg-indigo-100 dark:hover:bg-indigo-900/80 transition-colors"
-                  >
-                    إلغاء التصفية وإظهار الجميع
-                  </button>
-                </div>
+                <EmptyStateCard
+                  isFilterEmpty
+                  title="لا توجد نتائج مطابقة"
+                  description="جرّب تعديل كلمات البحث أو مسح الفلاتر النشطة لإظهار كافة العملاء."
+                  actionLabel="مسح الفلاتر"
+                  onAction={handleClearFilters}
+                />
               ) : (
                 <div className="space-y-6">
                   {companyGroups.map(({ company, clients: companyClients }) => (
@@ -1666,9 +1686,9 @@ export default function App() {
                       dashboardConfig={dashboardConfig}
                       usersMap={systemUsers}
                       onSelectClient={handleSelectClient}
-                      onEditClient={handleEditClient}
-                      onDeleteClient={handleSetClientToDelete}
-                      onArchiveToggle={handleArchiveToggle}
+                      onEditClient={isManager ? handleEditClient : undefined}
+                      onDeleteClient={isAdmin ? handleSetClientToDelete : undefined}
+                      onArchiveToggle={isManager ? handleArchiveToggle : undefined}
                       onAddTask={handleOpenAddTask}
                       onUpdateClient={handleUpdateClient}
                       onDragStart={handleDragStart}
@@ -1714,9 +1734,11 @@ export default function App() {
         isOpen={isAlertsOpen}
         onClose={handleCloseAlertsDrawer}
         alerts={alerts}
-        notifications={notifications}
+        notifications={scopedNotifications}
         markNotificationAsRead={markNotificationAsRead}
+        markNotificationsAsRead={markNotificationsAsRead}
         onSelectClient={handleSelectClient}
+        ownClientIds={isManager ? ownClientIds : undefined}
       />
       
       <TasksListModal
@@ -1778,47 +1800,62 @@ export default function App() {
       />
 
       <ConfirmationModal
-        isOpen={isResetConfirmOpen}
-        onClose={handleCloseResetConfirm}
-        onConfirm={seedInitialData}
-        title="إعادة تحميل البيانات النموذجية"
-        message="هل ترغب في تهيئة واستعادة البيانات الافتراضية في قاعدة البيانات؟"
-        confirmText="استعادة البيانات"
-        variant="warning"
-      />
-
-      <ConfirmationModal
-        isOpen={isSyncTasksConfirmOpen}
-        onClose={() => setIsSyncTasksConfirmOpen(false)}
-        onConfirm={async () => {
-          setIsSyncTasksConfirmOpen(false);
-          const res = await syncAllClientsTasksMatrix();
-          if (res.success) {
-            toast.success(`تم تحديث وجدولة مهام ${res.count} عميل حالي بنجاح`);
-          }
-        }}
-        title="تحديث مصفوفة مهام العملاء الحاليين"
-        message="هل ترغب في تحديث وجدولة كافة مهام جميع العملاء الحاليين طبقاً لمصفوفة المهام المحدثة (البريف، السيو، الميديا، السوشيال، والتقارير الأسبوعية) وتواريخ البداية وقواعد الـ SLA؟ سيتم الحفاظ التام على أي مهام مكتملة مسبقاً."
-        confirmText="تحديث وجدولة كافة المهام"
-        variant="primary"
-      />
-
-      <ConfirmationModal
         isOpen={!!clientToDelete}
         onClose={handleCloseDeleteConfirm}
         onConfirm={handleConfirmDeleteClient}
-        title="حذف العميل نهائياً"
-        message="هل أنت متأكد من حذف هذا العميل وجميع المهام والبيانات الخاصة به؟ لا يمكن التراجع عن هذه الخطوة."
-        confirmText="حذف العميل"
+        title="حذف العميل (نقل إلى سلة المحذوفات)"
+        message={
+          clientToDeleteObj
+            ? `هل أنت متأكد من حذف العميل "${clientToDeleteObj.clientName}"؟ سيتم نقله إلى سلة المحذوفات (حذف ناعم) وإخفاؤه من جميع القوائم والتقارير، ويمكن لمدير النظام استعادته لاحقاً من صفحة الأرشيف.`
+            : 'سيتم نقل هذا العميل إلى سلة المحذوفات (حذف ناعم) وإخفاؤه من جميع القوائم والتقارير. يمكن لمدير النظام استعادته لاحقاً من صفحة الأرشيف.'
+        }
+        confirmText="نقل إلى سلة المحذوفات"
+        cancelText="إلغاء"
         variant="danger"
       />
 
-      <EmergencyRecoveryModal
-        isOpen={isRecoveryModalOpen}
-        onClose={handleCloseRecoveryModal}
-        onStartRecovery={handleStartEmergencyRecovery}
-        isRecovering={isRecovering}
-        report={recoveryReport}
+      <ConfirmationModal
+        isOpen={!!clientToArchive}
+        onClose={() => setClientToArchive(null)}
+        onConfirm={handleConfirmArchiveToggle}
+        title={
+          clientToArchive && (clientToArchive.isArchived || clientToArchive.caseStatus === 'مكتمل' || clientToArchive.isLost)
+            ? 'تأكيد استعادة العميل من الأرشيف'
+            : 'تأكيد أرشفة العميل'
+        }
+        message={
+          clientToArchive
+            ? clientToArchive.isArchived || clientToArchive.caseStatus === 'مكتمل' || clientToArchive.isLost
+              ? `هل أنت متأكد من استعادة العميل "${clientToArchive.clientName}" إلى قائمة العملاء النشطين؟ سيعود العميل للظهور في لوحة التحكم ومتابعة المهام.`
+              : `هل أنت متأكد من أرشفة العميل "${clientToArchive.clientName}"؟ سيتم إخفاء العميل من لوحة التحكم الرئيسية ونقله إلى صفحة الأرشيف، ويمكن استعادته في أي وقت.`
+            : ''
+        }
+        confirmText={
+          clientToArchive && (clientToArchive.isArchived || clientToArchive.caseStatus === 'مكتمل' || clientToArchive.isLost)
+            ? 'استعادة العميل'
+            : 'أرشفة العميل'
+        }
+        cancelText="إلغاء"
+        variant={
+          clientToArchive && (clientToArchive.isArchived || clientToArchive.caseStatus === 'مكتمل' || clientToArchive.isLost)
+            ? 'success'
+            : 'warning'
+        }
+      />
+
+      <ConfirmationModal
+        isOpen={!!bulkArchiveTargets && bulkArchiveTargets.length > 0}
+        onClose={() => setBulkArchiveTargets(null)}
+        onConfirm={handleConfirmBulkArchive}
+        title="تأكيد الأرشفة الجماعية"
+        message={
+          bulkArchiveTargets
+            ? `هل أنت متأكد من أرشفة عدد (${bulkArchiveTargets.length}) عميل انتهت عقودهم منذ أكثر من شهر؟ سيتم نقلهم إلى صفحة الأرشيف وإخفاؤهم من لوحة التحكم الرئيسية.`
+            : ''
+        }
+        confirmText="تأكيد الأرشفة"
+        cancelText="إلغاء"
+        variant="warning"
       />
 
       <EscalationModal

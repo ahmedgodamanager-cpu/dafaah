@@ -1,18 +1,20 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { Client, DashboardConfig } from '../types';
-import { CheckSquare, Clock, Trash2, Archive, ArchiveRestore, Edit3, ArrowRightLeft, MoreVertical, Eye, MessageSquare, Key } from 'lucide-react';
+import { CheckSquare, Clock, Trash2, Archive, ArchiveRestore, Edit3, ArrowRightLeft, MoreVertical, Eye, MessageSquare, Key, PauseCircle, Phone } from 'lucide-react';
 import { getDaysDifference, getRemainingContractDays, getWhatsAppLink, formatDateArabic } from '../utils/dateUtils';
+import { NO_CONTACT_NUMBER_LABEL, getClientContactNumber, getClientContactWhatsAppHref } from '../utils/clientContact';
+import { isClientOnHold, isTaskOnHold, getEffectiveHoldReason } from '../utils/holdUtils';
 import { useAuth } from '../context/AuthContext';
+import { isManagerUser } from '../utils/userStatusUtils';
+import { canViewClientContactNumber } from '../utils/departmentScope';
 import { toast } from 'react-hot-toast';
-import { doc, updateDoc } from 'firebase/firestore';
-import { db } from '../firebase';
 import { ClientCredentialsModal } from './ClientCredentialsModal';
 
 interface ClientListTableProps {
   clients: Client[];
   onSelect: (id: string) => void;
-  onEdit: (client: Client) => void;
+  onEdit?: (client: Client) => void;
   onDelete?: (id: string) => void;
   onArchiveToggle?: (client: Client) => void;
   onAddTask: (id: string) => void;
@@ -102,8 +104,9 @@ const ClientTableRow = React.memo<ClientTableRowProps>(({
 
   const isFirst30Days = elapsedContractDaysSinceStart >= 0 && elapsedContractDaysSinceStart <= 30;
 
-  const { profile } = useAuth();
-  const canShowAssigned = profile?.role === 'admin' || profile?.role === 'account_manager_head';
+  const { user, profile, claimRole } = useAuth();
+  const canShowAssigned = isManagerUser(user, profile, claimRole);
+  const canSeeContactNumber = canViewClientContactNumber(profile);
   const assignedName = useMemo(() => {
     if (client.createdBy && usersMap && usersMap[client.createdBy]) {
       return usersMap[client.createdBy];
@@ -129,8 +132,23 @@ const ClientTableRow = React.memo<ClientTableRowProps>(({
     return 'غير محدد';
   }, [client.ownerName, client.assignedToName, client.assignedTo, client.accountManager, client.createdBy, usersMap]);
 
-  const handleSelectClient = useCallback(() => {
+  const contactNumber = useMemo(() => getClientContactNumber(client), [client]);
+  const contactWhatsAppHref = useMemo(() => getClientContactWhatsAppHref(client), [client]);
+
+  const handleSelectClient = useCallback((e?: React.MouseEvent) => {
+    e?.stopPropagation();
     onSelect(client.id);
+  }, [onSelect, client.id]);
+
+  const handleRowKeyDown = useCallback((e: React.KeyboardEvent<HTMLTableRowElement>) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      const target = e.target as HTMLElement | null;
+      if (target && target !== e.currentTarget && target.closest('button, a, input, select')) {
+        return;
+      }
+      e.preventDefault();
+      onSelect(client.id);
+    }
   }, [onSelect, client.id]);
 
   const handleDropdownClick = useCallback((e: React.MouseEvent<HTMLButtonElement>) => {
@@ -138,7 +156,13 @@ const ClientTableRow = React.memo<ClientTableRowProps>(({
   }, [onToggleDropdown, client]);
 
   return (
-    <tr className="hover:bg-slate-50/90 dark:hover:bg-[#27272A]/60 transition-colors duration-200 group">
+    <tr
+      role="button"
+      tabIndex={0}
+      onClick={handleSelectClient}
+      onKeyDown={handleRowKeyDown}
+      className="hover:bg-slate-50/90 dark:hover:bg-[#27272A]/60 transition-colors duration-200 group cursor-pointer focus:outline-none focus-visible:bg-indigo-50/70 dark:focus-visible:bg-indigo-950/30"
+    >
       <td className="py-4 px-6">
         <div className="flex flex-col gap-1 items-start">
           <button 
@@ -169,11 +193,52 @@ const ClientTableRow = React.memo<ClientTableRowProps>(({
             </span>
           )}
         </div>
+        {canSeeContactNumber && (
+          <div
+            className="mt-1.5 flex items-center gap-1.5 flex-wrap text-[11px]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Phone className="w-3 h-3 text-slate-400 shrink-0" />
+            {contactNumber ? (
+              <>
+                <span dir="ltr" className="font-mono font-bold text-slate-700 dark:text-slate-200 select-all">
+                  {contactNumber}
+                </span>
+                {contactWhatsAppHref && (
+                  <a
+                    href={contactWhatsAppHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 hover:bg-emerald-500/25 transition-colors"
+                    title="فتح محادثة واتساب"
+                  >
+                    <MessageSquare className="w-3 h-3" />
+                    <span>واتساب</span>
+                  </a>
+                )}
+              </>
+            ) : (
+              <span className="text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                {NO_CONTACT_NUMBER_LABEL}
+              </span>
+            )}
+          </div>
+        )}
       </td>
       <td className="py-4 px-6 whitespace-nowrap">
-        <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold border ${statusBadgeClass}`}>
-          {client.caseStatus}
-        </span>
+        {isClientOnHold(client) ? (
+          <span
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold border bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35"
+            title={getEffectiveHoldReason(null, client)}
+          >
+            <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>معلق</span>
+          </span>
+        ) : (
+          <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold border ${statusBadgeClass}`}>
+            {client.caseStatus}
+          </span>
+        )}
       </td>
       <td className="py-4 px-6 whitespace-nowrap">
         {client.contract ? (
@@ -186,25 +251,25 @@ const ClientTableRow = React.memo<ClientTableRowProps>(({
       </td>
       <td className="py-4 px-6 whitespace-nowrap">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-bold text-[var(--text)] font-mono">{completedTasks} / {totalTasks}</span>
+          <span className="text-xs font-bold text-[var(--text)] font-mono tabular-nums">{completedTasks} / {totalTasks}</span>
           <div className="flex-1 max-w-[80px] h-1.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
             <div 
               className="h-full bg-indigo-500 rounded-full transition-all duration-300"
               style={{ width: `${progressPercent}%` }}
             />
           </div>
-          <span className="text-[11px] text-[var(--text-muted)] font-mono">({remainingTasks} متبقي)</span>
+          <span className="text-[11px] text-[var(--text-muted)] font-mono tabular-nums">({remainingTasks} متبقي)</span>
         </div>
       </td>
       <td className="py-4 px-6 whitespace-nowrap">
         <div className="flex items-center gap-1.5">
           <Clock className={`w-3.5 h-3.5 ${isExpired ? 'text-red-500' : 'text-slate-400'}`} />
-          <span className={`text-xs font-bold ${isExpired ? 'text-red-500' : contractDaysDiff <= 7 ? 'text-amber-500' : 'text-[var(--text-muted)]'}`}>
+          <span className={`text-xs font-bold tabular-nums ${isExpired ? 'text-red-500' : contractDaysDiff <= 7 ? 'text-amber-500' : 'text-[var(--text-muted)]'}`}>
             {isExpired ? 'انتهى' : `متبقي ${contractDaysDiff} يوم`}
           </span>
         </div>
       </td>
-      <td className="py-4 px-6 text-center whitespace-nowrap">
+      <td className="py-4 px-6 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
         <div className="flex justify-center items-center gap-2">
           <button 
             type="button"
@@ -247,6 +312,8 @@ export const ClientListTable: React.FC<ClientListTableProps> = React.memo(({
   config,
   usersMap,
 }) => {
+  const { profile } = useAuth();
+  const canSeeContactNumber = canViewClientContactNumber(profile);
   const [activeMenu, setActiveMenu] = useState<{
     clientId: string;
     client: Client;
@@ -295,7 +362,7 @@ export const ClientListTable: React.FC<ClientListTableProps> = React.memo(({
   }, []);
 
   const handleEditClick = useCallback(() => {
-    if (!activeMenu) return;
+    if (!activeMenu || !onEdit) return;
     const c = activeMenu.client;
     setActiveMenu(null);
     onEdit(c);
@@ -387,14 +454,16 @@ export const ClientListTable: React.FC<ClientListTableProps> = React.memo(({
         >
           <div className="p-1 space-y-0.5">
             {/* Edit Option */}
-            <button
-              type="button"
-              onClick={handleEditClick}
-              className="w-full flex items-center gap-2 px-3 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#27272A] rounded-xl transition-colors text-right cursor-pointer"
-            >
-              <Edit3 className="w-4 h-4 text-indigo-500" />
-              <span>تعديل بيانات العميل</span>
-            </button>
+            {onEdit && (
+              <button
+                type="button"
+                onClick={handleEditClick}
+                className="w-full flex items-center gap-2 px-3 py-2 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#27272A] rounded-xl transition-colors text-right cursor-pointer"
+              >
+                <Edit3 className="w-4 h-4 text-indigo-500" />
+                <span>تعديل بيانات العميل</span>
+              </button>
+            )}
 
             {/* Add Task Option */}
             <button
@@ -406,42 +475,46 @@ export const ClientListTable: React.FC<ClientListTableProps> = React.memo(({
               <span>إضافة مهمة جديدة</span>
             </button>
 
-            {/* WhatsApp Overdue Reminder Option */}
-            <button
-              type="button"
-              onClick={() => {
-                const c = activeMenu.client;
-                if (!c.clientNumber) {
-                  toast.error('لا يوجد رقم هاتف مسجل لهذا العميل');
-                  return;
-                }
-                const tasks = c.tasks || [];
-                let refDate = new Date();
-                if (c.caseStatus === 'hold' && c.holdStartDate) {
-                  refDate = new Date(c.holdStartDate);
-                }
-                const overdueTasks = tasks.filter(t => !t.completed && getDaysDifference(t.dueDate, refDate) < 0);
-                const overdueCount = overdueTasks.length;
-                let message = '';
-                if (overdueCount > 0) {
-                  const taskListPreview = overdueTasks
-                    .slice(0, 5)
-                    .map(t => `• ${t.title}${t.dueDate ? ` (موعد الاستحقاق: ${formatDateArabic(t.dueDate)})` : ''}`)
-                    .join('\n');
-                  const moreTasksText = overdueTasks.length > 5 ? `\n• و ${overdueTasks.length - 5} مهام أخرى...` : '';
-                  message = `السلام عليكم ورحمة الله وبركاته،\nأهلاً بك أستاذ/ة ${c.clientName} 🌸\n\nنود إحاطتكم بخصوص متابعة سير العمل لمشروعكم (${c.companyName || 'رمّاح - Ramah'}):\nيوجد لدينا حالياً (${overdueCount}) ${overdueCount === 1 ? 'مهمة متأخرة تتطلب' : overdueCount === 2 ? 'مهمتان متأخرتان تتطلبان' : 'مهام متأخرة تتطلب'} المتابعة والاعتماد:\n\n${taskListPreview}${moreTasksText}\n\nيرجى التكرم بالاطلاع والمتابعة ليتسنى لفريق العمل مواصلة التنفيذ وفق الجدول المحدد.\n\nشاكرين ومقدرين حسن تعاونكم الدائم 🙏`;
-                } else {
-                  message = `السلام عليكم ورحمة الله وبركاته،\nأهلاً بك أستاذ/ة ${c.clientName} 🌸\n\nنود إحاطتكم بخصوص متابعة سير العمل لمشروعكم (${c.companyName || 'رمّاح - Ramah'}):\nنحيطكم علماً بأن جميع مهام العمل تسير وفق الجدول الزمني المحدد دون أي تأخير، وفريق العمل مستمر في التنفيذ بأعلى جودة.\n\nشاكرين ومقدرين حسن تعاونكم الدائم 🙏`;
-                }
-                const url = getWhatsAppLink(c.clientNumber, message);
-                window.open(url, '_blank', 'noopener,noreferrer');
-                setActiveMenu(null);
-              }}
-              className="w-full flex items-center gap-2 px-3 py-2 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 rounded-xl transition-colors text-right cursor-pointer font-medium"
-            >
-              <MessageSquare className="w-4 h-4 text-emerald-500" />
-              <span>مراسلة واتساب (حالة المهام)</span>
-            </button>
+            {/* WhatsApp Overdue Reminder Option (Admin & Account Manager only) */}
+            {canSeeContactNumber && (
+              <button
+                type="button"
+                onClick={() => {
+                  const c = activeMenu.client;
+                  if (!c.clientNumber) {
+                    toast.error('لا يوجد رقم هاتف مسجل لهذا العميل');
+                    return;
+                  }
+                  const tasks = c.tasks || [];
+                  let refDate = new Date();
+                  if (c.caseStatus === 'hold' && c.holdStartDate) {
+                    refDate = new Date(c.holdStartDate);
+                  }
+                  const overdueTasks = isClientOnHold(c)
+                    ? []
+                    : tasks.filter(t => !t.completed && !isTaskOnHold(t, c) && getDaysDifference(t.dueDate, refDate) < 0);
+                  const overdueCount = overdueTasks.length;
+                  let message = '';
+                  if (overdueCount > 0) {
+                    const taskListPreview = overdueTasks
+                      .slice(0, 5)
+                      .map(t => `• ${t.title}${t.dueDate ? ` (موعد الاستحقاق: ${formatDateArabic(t.dueDate)})` : ''}`)
+                      .join('\n');
+                    const moreTasksText = overdueTasks.length > 5 ? `\n• و ${overdueTasks.length - 5} مهام أخرى...` : '';
+                    message = `السلام عليكم ورحمة الله وبركاته،\nأهلاً بك أستاذ/ة ${c.clientName} 🌸\n\nنود إحاطتكم بخصوص متابعة سير العمل لمشروعكم (${c.companyName || 'رمّاح - Ramah'}):\nيوجد لدينا حالياً (${overdueCount}) ${overdueCount === 1 ? 'مهمة متأخرة تتطلب' : overdueCount === 2 ? 'مهمتان متأخرتان تتطلبان' : 'مهام متأخرة تتطلب'} المتابعة والاعتماد:\n\n${taskListPreview}${moreTasksText}\n\nيرجى التكرم بالاطلاع والمتابعة ليتسنى لفريق العمل مواصلة التنفيذ وفق الجدول المحدد.\n\nشاكرين ومقدرين حسن تعاونكم الدائم 🙏`;
+                  } else {
+                    message = `السلام عليكم ورحمة الله وبركاته،\nأهلاً بك أستاذ/ة ${c.clientName} 🌸\n\nنود إحاطتكم بخصوص متابعة سير العمل لمشروعكم (${c.companyName || 'رمّاح - Ramah'}):\nنحيطكم علماً بأن جميع مهام العمل تسير وفق الجدول الزمني المحدد دون أي تأخير، وفريق العمل مستمر في التنفيذ بأعلى جودة.\n\nشاكرين ومقدرين حسن تعاونكم الدائم 🙏`;
+                  }
+                  const url = getWhatsAppLink(c.clientNumber, message);
+                  window.open(url, '_blank', 'noopener,noreferrer');
+                  setActiveMenu(null);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 rounded-xl transition-colors text-right cursor-pointer font-medium"
+              >
+                <MessageSquare className="w-4 h-4 text-emerald-500" />
+                <span>مراسلة واتساب (حالة المهام)</span>
+              </button>
+            )}
 
             {/* Social & Salla & Ad Access Credentials Option */}
             <button
@@ -500,22 +573,10 @@ export const ClientListTable: React.FC<ClientListTableProps> = React.memo(({
           isOpen={!!credentialsClient}
           onClose={() => setCredentialsClient(null)}
           client={credentialsClient}
-          onSave={async (updated) => {
-            if (onUpdateClient) {
-              const ok = await onUpdateClient(updated);
-              return ok;
-            }
-            try {
-              const ref = doc(db, 'clients', credentialsClient.id);
-              await updateDoc(ref, {
-                credentials: updated.credentials,
-                gmailEmail: updated.gmailEmail || '',
-                lastUpdated: new Date().toISOString()
-              });
-              return true;
-            } catch {
-              return false;
-            }
+          onSave={async () => {
+            // Credentials are persisted directly on the server via POST /api/credentials/encrypt;
+            // the live Firestore listener updates client state automatically.
+            return true;
           }}
         />
       )}

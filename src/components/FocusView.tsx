@@ -11,19 +11,63 @@ import {
   ChevronLeft,
   ChevronRight,
   Search,
-  Trash2
+  Trash2,
+  X,
+  User as UserIcon,
+  Phone,
+  Building2,
+  FileText,
+  Calendar,
 } from 'lucide-react';
 import { Client, TaskItem } from '../types';
-import { formatDateArabic, getDaysDifference, getTodayStr, getWhatsAppLink } from '../utils/dateUtils';
+import { CATEGORIES_INFO } from '../data/initialClients';
+import { formatDateArabic, getDaysDifference, getTodayStr } from '../utils/dateUtils';
+import {
+  NO_CONTACT_NUMBER_LABEL,
+  getClientContactNumber,
+  getClientContactWhatsAppHref,
+  resolveTaskOrClientAssignee,
+} from '../utils/clientContact';
+import {
+  DepartmentResponsibleResolution,
+  RecordedContractInfo,
+  getRecordedContractInfo,
+  resolveDepartmentResponsibleForTask,
+} from '../utils/clientManagement';
+import { isTaskOnHold } from '../utils/holdUtils';
+import { matchesArabicQuery } from '../utils/searchUtils';
+import { ConfirmationModal } from './ConfirmationModal';
+import { EmptyStateCard } from './LoadingSkeletons';
+import { useAuth } from '../context/AuthContext';
+import {
+  WAITING_APPROVAL_EMPTY_STATE_AR,
+  canViewClientContactNumber,
+  filterFollowUpsByDepartmentScope,
+  isPendingOrUnassignedDepartmentUser,
+} from '../utils/departmentScope';
 
-type FocusItem = { client: Client; task: TaskItem; daysDiff: number };
+type FocusItem = {
+  client: Client;
+  task: TaskItem;
+  daysDiff: number;
+  isOnHold: boolean;
+  assigneeName: string;
+  wholeClientAssigneeName: string;
+  departmentResponsible: DepartmentResponsibleResolution;
+  companyLabel: string;
+  contractTypeLabel: string;
+  contractInfo: RecordedContractInfo;
+  contactNumber: string;
+  whatsAppHref: string | null;
+};
 type FocusFilter = 'all' | 'overdue' | 'today' | 'soon';
 
 interface FocusViewProps {
   clients: Client[];
   onSelectClient: (clientId: string) => void;
   onCompleteTask: (clientId: string, task: Partial<TaskItem> & { id: string }) => Promise<boolean | void>;
-  onDeleteTask?: (clientId: string, taskId: string) => Promise<void> | void;
+  onDeleteTask?: (clientId: string, taskId: string) => Promise<boolean | void> | void;
+  usersMap?: Record<string, string>;
   initialFilter?: FocusFilter;
 }
 
@@ -33,14 +77,28 @@ export const FocusView: React.FC<FocusViewProps> = ({
   onSelectClient, 
   onCompleteTask, 
   onDeleteTask,
+  usersMap,
   initialFilter = 'all'
 }) => {
+  const { profile } = useAuth();
+  const canSeeContactNumber = useMemo(() => canViewClientContactNumber(profile), [profile]);
+  const isPendingDeptUser = useMemo(
+    () => isPendingOrUnassignedDepartmentUser(profile, clients),
+    [profile, clients]
+  );
   const [filter, setFilter] = useState<FocusFilter>(initialFilter);
   const [selectedClientId, setSelectedClientId] = useState<string>('all');
+  const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [completingId, setCompletingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    message: string;
+    confirmText: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
 
   // Sync when initialFilter prop changes
   React.useEffect(() => {
@@ -50,12 +108,41 @@ export const FocusView: React.FC<FocusViewProps> = ({
     }
   }, [initialFilter]);
 
-  // All open tasks due within 7 days or overdue
-  const allTasks = useMemo<FocusItem[]>(() => clients
-    .flatMap(client => (client.tasks || [])
-      .filter(task => !task.completed)
-      .map(task => ({ client, task, daysDiff: getDaysDifference(task.dueDate) })))
-    .filter(item => item.daysDiff <= 7), [clients]);
+  // All open tasks due within 7 days or overdue (excluding soft-deleted clients, held tasks, and outside department scope)
+  const allTasks = useMemo<FocusItem[]>(() => {
+    const rawItems = clients
+      .filter(client => !client.isDeleted)
+      .flatMap(client => {
+        const contactNumber = canSeeContactNumber ? getClientContactNumber(client) : '';
+        const whatsAppHref = canSeeContactNumber ? getClientContactWhatsAppHref(client) : null;
+        const wholeClientAssigneeName = resolveTaskOrClientAssignee(client, null, usersMap);
+        const contractInfo = getRecordedContractInfo(client);
+        const companyLabel = (client.companyName || client.groupName || '').trim() || 'بدون شركة';
+        const contractTypeLabel = (client.contract || '').trim() || 'عقد غير محدد';
+        return (client.tasks || [])
+          .filter(task => !task.completed && !isTaskOnHold(task, client))
+          .map(task => ({
+            client,
+            task,
+            daysDiff: getDaysDifference(task.dueDate),
+            isOnHold: false,
+            assigneeName: resolveTaskOrClientAssignee(client, task, usersMap),
+            wholeClientAssigneeName,
+            departmentResponsible: resolveDepartmentResponsibleForTask(
+              client,
+              task.category,
+              usersMap
+            ),
+            companyLabel,
+            contractTypeLabel,
+            contractInfo,
+            contactNumber,
+            whatsAppHref,
+          }));
+      })
+      .filter(item => item.daysDiff <= 7);
+    return filterFollowUpsByDepartmentScope(rawItems, profile);
+  }, [clients, profile, usersMap]);
 
   // Clients options list with stats for client selector
   const clientOptionsList = useMemo(() => {
@@ -94,11 +181,16 @@ export const FocusView: React.FC<FocusViewProps> = ({
     soon: allTasks.filter(item => item.daysDiff > 0 && item.daysDiff <= 3).length,
   }), [allTasks]);
 
-  // Filtered tasks by client, filter status, and search query
+  // Filtered tasks by client, department, filter status, and search query
   const filteredTasks = useMemo(() => {
     const list = allTasks.filter(item => {
       // Filter by selected client
       if (selectedClientId !== 'all' && item.client.id !== selectedClientId) {
+        return false;
+      }
+
+      // Filter by department
+      if (selectedCategory !== 'all' && item.task.category !== selectedCategory) {
         return false;
       }
 
@@ -107,13 +199,24 @@ export const FocusView: React.FC<FocusViewProps> = ({
       if (filter === 'today' && item.daysDiff !== 0) return false;
       if (filter === 'soon' && (item.daysDiff <= 0 || item.daysDiff > 3)) return false;
 
-      // Filter by search query
+      // Filter by search query (Arabic-aware, case-insensitive)
       if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchesTitle = (item.task.title || '').toLowerCase().includes(q);
-        const matchesCode = (item.task.taskNumber || '').toLowerCase().includes(q) || (item.client.code || '').toLowerCase().includes(q);
-        const matchesClient = (item.client.clientName || '').toLowerCase().includes(q);
-        if (!matchesTitle && !matchesCode && !matchesClient) return false;
+        const matches = matchesArabicQuery(searchQuery, [
+          item.task.title,
+          item.task.taskNumber,
+          item.client.code,
+          item.client.clientName,
+          item.companyLabel,
+          item.contractTypeLabel,
+          item.contractInfo.displayLabel,
+          item.wholeClientAssigneeName,
+          item.departmentResponsible.displayName,
+          item.assigneeName,
+          item.contactNumber,
+          item.task.assignedTo,
+          item.task.notes,
+        ]);
+        if (!matches) return false;
       }
 
       return true;
@@ -124,7 +227,21 @@ export const FocusView: React.FC<FocusViewProps> = ({
     // 2. Due today (daysDiff === 0)
     // 3. Due soonest (1, 2, 3 days...)
     return list.sort((a, b) => a.daysDiff - b.daysDiff);
-  }, [allTasks, selectedClientId, filter, searchQuery]);
+  }, [allTasks, selectedClientId, selectedCategory, filter, searchQuery]);
+
+  const activeFilterCount =
+    (filter !== 'all' ? 1 : 0) +
+    (selectedClientId !== 'all' ? 1 : 0) +
+    (selectedCategory !== 'all' ? 1 : 0) +
+    (searchQuery.trim() ? 1 : 0);
+
+  const handleClearFilters = () => {
+    setFilter('all');
+    setSelectedClientId('all');
+    setSelectedCategory('all');
+    setSearchQuery('');
+    setCurrentPage(1);
+  };
 
   const PAGE_SIZE = 8;
   const totalPages = Math.max(1, Math.ceil(filteredTasks.length / PAGE_SIZE));
@@ -171,26 +288,48 @@ export const FocusView: React.FC<FocusViewProps> = ({
     }
   };
 
-  const handleDelete = async (item: FocusItem) => {
+  const handleDelete = (item: FocusItem) => {
     if (!onDeleteTask) return;
-    if (window.confirm(`هل أنت متأكد من حذف المهمة "${item.task.title}" نهائياً؟`)) {
-      setDeletingId(item.task.id);
-      try {
-        await onDeleteTask(item.client.id, item.task.id);
-      } finally {
-        setDeletingId(null);
-      }
-    }
+    setPendingConfirm({
+      title: 'حذف المهمة',
+      message: `هل أنت متأكد من حذف المهمة "${item.task.title}" الخاصة بالعميل "${item.client.clientName}" نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`,
+      confirmText: 'حذف المهمة',
+      onConfirm: async () => {
+        setDeletingId(item.task.id);
+        try {
+          await onDeleteTask(item.client.id, item.task.id);
+        } finally {
+          setDeletingId(null);
+        }
+      },
+    });
   };
 
-  const handleBulkDeleteFiltered = async () => {
+  const handleBulkDeleteFiltered = () => {
     if (!onDeleteTask || filteredTasks.length === 0) return;
-    if (window.confirm(`هل أنت متأكد من حذف جميع المهام المعروضة حالياً (${filteredTasks.length} مهمة) نهائياً؟`)) {
-      for (const item of filteredTasks) {
-        await onDeleteTask(item.client.id, item.task.id);
-      }
-    }
+    const itemsToDelete = [...filteredTasks];
+    setPendingConfirm({
+      title: 'حذف المهام المعروضة',
+      message: `هل أنت متأكد من حذف جميع المهام المعروضة حالياً (${itemsToDelete.length} مهمة) نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`,
+      confirmText: `حذف ${itemsToDelete.length} مهمة`,
+      onConfirm: async () => {
+        for (const item of itemsToDelete) {
+          await onDeleteTask(item.client.id, item.task.id);
+        }
+      },
+    });
   };
+
+  if (isPendingDeptUser) {
+    return (
+      <div className="py-6" dir="rtl">
+        <EmptyStateCard
+          title={WAITING_APPROVAL_EMPTY_STATE_AR}
+          description="لا توجد مهام متابعة معروضة قبل اعتماد المدير لصلاحية قسمك والعملاء المخصّصين لك."
+        />
+      </div>
+    );
+  }
 
   return (
     <section className="space-y-5">
@@ -301,9 +440,9 @@ export const FocusView: React.FC<FocusViewProps> = ({
       {/* Task List Container with Client-Selection Header */}
       <div id="focus-tasks-section" className="overflow-hidden rounded-2xl border border-[#27272A] bg-[#18181B] shadow-xs">
         {/* Header and Client Selector Controls */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#27272A] px-5 py-4 bg-[#18181B]">
-          <div>
-            <div className="flex items-center gap-2">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5 sm:gap-4 border-b border-[#27272A] px-3.5 sm:px-5 py-4 bg-[#18181B]">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="font-bold text-[#FAFAFA] text-sm sm:text-base">قائمة الأولويات والمهام</h2>
               <span className="text-xs font-mono text-[#A1A1AA] bg-[#09090B] px-2 py-0.5 rounded-md border border-[#27272A]">
                 {filteredTasks.length} مهمة
@@ -315,17 +454,19 @@ export const FocusView: React.FC<FocusViewProps> = ({
           </div>
 
           {/* Client Selector */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-2 bg-[#09090B] border border-indigo-500/30 p-1.5 rounded-xl">
-              <Users className="w-4 h-4 text-indigo-400 mr-1 shrink-0" />
-              <span className="text-xs font-bold text-[#FAFAFA] whitespace-nowrap">اختيار العميل:</span>
+          <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 bg-[#09090B] border border-indigo-500/30 p-1.5 rounded-xl w-full sm:w-auto min-w-0">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <Users className="w-4 h-4 text-indigo-400 mr-1 shrink-0" />
+                <span className="text-xs font-bold text-[#FAFAFA] whitespace-nowrap">اختيار العميل:</span>
+              </div>
               <select
                 value={selectedClientId}
                 onChange={(e) => {
                   setSelectedClientId(e.target.value);
                   setCurrentPage(1);
                 }}
-                className="bg-[#18181B] text-[#FAFAFA] text-xs font-bold py-1.5 px-3 rounded-lg border border-[#27272A] outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer max-w-[200px] sm:max-w-[280px]"
+                className="bg-[#18181B] text-[#FAFAFA] text-xs font-bold py-2 px-3 rounded-lg border border-[#27272A] outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer w-full sm:w-auto sm:max-w-[280px] min-w-0"
               >
                 <option value="all">جميع العملاء ({clientOptionsList.length} عميل)</option>
                 {clientOptionsList.map(({ client, overdueCount, todayCount, totalFocusTasks }) => (
@@ -343,7 +484,7 @@ export const FocusView: React.FC<FocusViewProps> = ({
                   setSelectedClientId('all');
                   setCurrentPage(1);
                 }}
-                className="px-2.5 py-1.5 text-xs text-[#A1A1AA] hover:text-[#FAFAFA] bg-[#09090B] hover:bg-[#27272A] border border-[#27272A] rounded-xl transition-colors cursor-pointer"
+                className="px-3 py-2 text-xs text-[#A1A1AA] hover:text-[#FAFAFA] bg-[#09090B] hover:bg-[#27272A] border border-[#27272A] rounded-xl transition-colors cursor-pointer"
               >
                 عرض كل العملاء
               </button>
@@ -367,9 +508,50 @@ export const FocusView: React.FC<FocusViewProps> = ({
                     {selectedClientData.client.code}
                   </span>
                 </div>
-                <p className="text-xs text-[#A1A1AA] mt-0.5">
-                  {selectedClientData.client.companyName || 'بدون شركة'}
-                </p>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA] mt-0.5">
+                  <span>{selectedClientData.client.companyName || 'بدون شركة'}</span>
+                  <span className="text-[#3F3F46]">•</span>
+                  <span className="inline-flex items-center gap-1 text-[#FAFAFA] font-semibold">
+                    <UserIcon className="w-3 h-3 text-indigo-400 shrink-0" />
+                    <span>{resolveTaskOrClientAssignee(selectedClientData.client, null, usersMap)}</span>
+                  </span>
+                  {canSeeContactNumber && (
+                    <>
+                      <span className="text-[#3F3F46]">•</span>
+                      {(() => {
+                        const num = getClientContactNumber(selectedClientData.client);
+                        const wa = getClientContactWhatsAppHref(selectedClientData.client);
+                        if (!num) {
+                          return (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-[#71717A]">
+                              <Phone className="w-3 h-3 shrink-0" />
+                              <span>{NO_CONTACT_NUMBER_LABEL}</span>
+                            </span>
+                          );
+                        }
+                        return (
+                          <span className="inline-flex items-center gap-1.5">
+                            <Phone className="w-3 h-3 text-emerald-400 shrink-0" />
+                            <span dir="ltr" className="font-mono font-semibold text-[#FAFAFA] select-all">
+                              {num}
+                            </span>
+                            {wa && (
+                              <a
+                                href={wa}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 transition-colors"
+                              >
+                                <MessageCircle className="w-3 h-3 shrink-0" />
+                                <span>واتساب</span>
+                              </a>
+                            )}
+                          </span>
+                        );
+                      })()}
+                    </>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -402,19 +584,52 @@ export const FocusView: React.FC<FocusViewProps> = ({
         )}
 
         {/* Quick Search and Filter Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-[#27272A] bg-[#141416]">
-          <div className="relative flex-1 sm:flex-initial">
-            <Search className="w-3.5 h-3.5 absolute right-3 top-2.5 text-[#71717A]" />
-            <input
-              type="text"
-              value={searchQuery}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 sm:px-5 py-3 border-b border-[#27272A] bg-[#141416]">
+          <div className="flex flex-wrap items-center gap-2 flex-1">
+            <div className="relative flex-1 sm:flex-initial">
+              <Search className="w-3.5 h-3.5 absolute right-3 top-2.5 text-[#71717A]" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setCurrentPage(1);
+                }}
+                placeholder="بحث في المهمة، الكود، أو العميل..."
+                className="pr-8 pl-3 py-1.5 text-xs bg-[#09090B] border border-[#27272A] rounded-xl text-[#FAFAFA] placeholder-[#71717A] outline-none focus:ring-1 focus:ring-indigo-500 w-full sm:w-64"
+              />
+            </div>
+
+            <select
+              value={selectedCategory}
               onChange={(e) => {
-                setSearchQuery(e.target.value);
+                setSelectedCategory(e.target.value);
                 setCurrentPage(1);
               }}
-              placeholder="بحث في المهمة، الكود، أو العميل..."
-              className="pr-8 pl-3 py-1.5 text-xs bg-[#09090B] border border-[#27272A] rounded-xl text-[#FAFAFA] placeholder-[#71717A] outline-none focus:ring-1 focus:ring-indigo-500 w-full sm:w-64"
-            />
+              aria-label="تصفية حسب القسم"
+              className="py-1.5 px-3 text-xs bg-[#09090B] border border-[#27272A] rounded-xl text-[#FAFAFA] font-semibold outline-none cursor-pointer focus:ring-1 focus:ring-indigo-500"
+            >
+              <option value="all">جميع الأقسام</option>
+              {CATEGORIES_INFO.map(cat => (
+                <option key={cat.id} value={cat.id}>{cat.nameAr}</option>
+              ))}
+            </select>
+
+            {activeFilterCount > 0 && (
+              <>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[11px] font-bold tabular-nums">
+                  الفلاتر النشطة: {activeFilterCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleClearFilters}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-rose-300 hover:text-white bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/30 rounded-xl transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>مسح الفلاتر</span>
+                </button>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -426,39 +641,34 @@ export const FocusView: React.FC<FocusViewProps> = ({
                 title="حذف جميع المهام المعروضة حالياً نهائياً"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>حذف كل المعروض ({filteredTasks.length})</span>
-              </button>
-            )}
-            {filter !== 'all' && (
-              <button
-                type="button"
-                onClick={() => {
-                  setFilter('all');
-                  setCurrentPage(1);
-                }}
-                className="text-xs font-bold text-indigo-400 hover:text-indigo-300 transition-colors cursor-pointer"
-              >
-                إلغاء تصفية الحالة
+                <span className="tabular-nums">حذف كل المعروض ({filteredTasks.length})</span>
               </button>
             )}
             <span className="text-xs text-[#A1A1AA]">
-              النتائج: <strong className="text-[#FAFAFA] font-mono">{filteredTasks.length}</strong>
+              النتائج: <strong className="text-[#FAFAFA] font-mono tabular-nums">{filteredTasks.length}</strong>
             </span>
           </div>
         </div>
 
         {/* Tasks List Content with Max Height Scroll */}
         {filteredTasks.length === 0 ? (
-          <div className="p-12 text-center text-xs text-[#A1A1AA]">
-            لا توجد مهام مطابقة للاختيار الحالي.
+          <div className="p-6">
+            <EmptyStateCard
+              icon={<CheckCircle2 className="w-6 h-6" />}
+              title={activeFilterCount > 0 ? 'لا توجد نتائج مطابقة' : 'لا توجد مهام عاجلة حالياً'}
+              description={
+                activeFilterCount > 0
+                  ? 'لم يتم العثور على مهام تطابق الفلاتر أو كلمة البحث الحالية.'
+                  : 'ممتاز! لا توجد مهام متأخرة أو مستحقة خلال الأيام السبعة القادمة.'
+              }
+              actionLabel={activeFilterCount > 0 ? 'مسح الفلاتر' : undefined}
+              onAction={activeFilterCount > 0 ? handleClearFilters : undefined}
+            />
           </div>
         ) : (
           <div>
             <div className="divide-y divide-[#27272A] max-h-[480px] overflow-y-auto">
               {paginatedTasks.map(item => {
-                // Same link builder as the client card / page (adds the 966 country code). The local
-                // copy here did not, so "56 580 9017" opened wa.me/565809017 — a Chilean number.
-                const whatsAppHref = getWhatsAppLink(item.client.clientNumber || '');
                 const isDelayed = item.daysDiff < 0;
                 const isToday = item.daysDiff === 0;
                 const badge = getTaskBadge(item.daysDiff);
@@ -485,8 +695,8 @@ export const FocusView: React.FC<FocusViewProps> = ({
                         <span className="block truncate font-bold text-[#FAFAFA] text-xs sm:text-sm group-hover:text-indigo-300 transition-colors">
                           {item.task.title}
                         </span>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA] font-mono">
-                          <span className="bg-[#09090B] border border-[#27272A] px-1.5 py-0.5 rounded text-[10px] text-[#A1A1AA] uppercase tracking-wider">
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
+                          <span className="bg-[#09090B] border border-[#27272A] px-1.5 py-0.5 rounded text-[10px] text-[#A1A1AA] font-mono uppercase tracking-wider">
                             {item.client.code}
                           </span>
                           <button
@@ -495,32 +705,90 @@ export const FocusView: React.FC<FocusViewProps> = ({
                               setSelectedClientId(item.client.id);
                               setCurrentPage(1);
                             }}
-                            className="text-[#A1A1AA] font-sans font-medium hover:text-indigo-400 hover:underline transition-colors cursor-pointer text-right"
+                            className="text-[#FAFAFA] font-sans font-semibold hover:text-indigo-400 hover:underline transition-colors cursor-pointer text-right"
                             title="تصفية مهام هذا العميل"
                           >
                             {item.client.clientName}
                           </button>
                           <span className="text-[#3F3F46]">•</span>
-                          <span className="text-[#A1A1AA]">{formatDateArabic(item.task.dueDate)}</span>
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#D4D4D8]">
+                            <Building2 className="w-3 h-3 text-[#71717A] shrink-0" />
+                            <span>{item.companyLabel}</span>
+                          </span>
+                          <span className="text-[#3F3F46]">•</span>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/10 border border-indigo-500/25 text-[10px] font-bold text-indigo-300">
+                            <FileText className="w-3 h-3 shrink-0" />
+                            <span>{item.contractTypeLabel}</span>
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                              item.contractInfo.hasRecordedDuration
+                                ? 'bg-[#09090B] border-[#27272A] text-[#D4D4D8]'
+                                : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                            }`}
+                          >
+                            <Calendar className="w-3 h-3 shrink-0" />
+                            <span>{item.contractInfo.displayLabel}</span>
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                              item.departmentResponsible.isAssigned
+                                ? 'bg-violet-500/15 border-violet-500/30 text-violet-300'
+                                : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                            }`}
+                          >
+                            <UserCheck className="w-3 h-3 shrink-0" />
+                            <span>
+                              مسؤول {item.departmentResponsible.departmentLabelAr}:{' '}
+                              {item.departmentResponsible.displayName}
+                            </span>
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#09090B] border border-[#27272A] text-[11px] font-semibold text-[#E4E4E7]">
+                            <UserIcon className="w-3 h-3 text-indigo-400 shrink-0" />
+                            <span>مدير الحساب: {item.wholeClientAssigneeName}</span>
+                          </span>
+                          {canSeeContactNumber && (
+                            <>
+                              <span className="text-[#3F3F46]">•</span>
+                              {item.contactNumber ? (
+                                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#09090B] border border-[#27272A] text-[11px]">
+                                  <Phone className="w-3 h-3 text-emerald-400 shrink-0" />
+                                  <span dir="ltr" className="font-mono font-semibold text-[#FAFAFA] select-all">
+                                    {item.contactNumber}
+                                  </span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#09090B] border border-[#27272A] text-[10px] text-[#71717A]">
+                                  <Phone className="w-3 h-3 opacity-60 shrink-0" />
+                                  <span>{NO_CONTACT_NUMBER_LABEL}</span>
+                                </span>
+                              )}
+                            </>
+                          )}
+                          <span className="text-[#3F3F46]">•</span>
+                          <span className="text-[#A1A1AA] font-mono">{formatDateArabic(item.task.dueDate)}</span>
                         </div>
                       </div>
                     </div>
 
                     {/* Badges & Actions */}
-                    <div className="flex shrink-0 items-center gap-2 relative z-10">
+                    <div className="flex flex-wrap sm:flex-nowrap sm:shrink-0 items-center gap-2 relative z-10">
                       <span className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border ${badge.className}`}>
                         {badge.label}
                       </span>
 
-                      {whatsAppHref !== '#' && (
+                      {item.whatsAppHref && (
                         <a
-                          href={whatsAppHref}
+                          href={item.whatsAppHref}
                           target="_blank"
-                          rel="noreferrer"
-                          title="فتح واتساب العميل"
-                          className="rounded-xl p-2 text-[#A1A1AA] hover:text-emerald-400 bg-transparent hover:bg-emerald-500/10 border border-[#27272A] hover:border-emerald-500/30 transition-all cursor-pointer"
+                          rel="noopener noreferrer"
+                          title={`فتح واتساب العميل (${item.contactNumber})`}
+                          className="inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-all cursor-pointer"
                         >
-                          <MessageCircle className="h-4 w-4" />
+                          <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+                          <span>واتساب</span>
                         </a>
                       )}
 
@@ -528,9 +796,9 @@ export const FocusView: React.FC<FocusViewProps> = ({
                         type="button"
                         onClick={() => onSelectClient(item.client.id)}
                         className="px-2.5 py-1.5 text-xs font-bold text-[#A1A1AA] hover:text-indigo-300 bg-transparent hover:bg-indigo-500/10 border border-[#27272A] hover:border-indigo-500/30 rounded-xl transition-all inline-flex items-center gap-1 cursor-pointer"
-                        title="عرض الملف الكامل"
+                        title="عرض التفاصيل"
                       >
-                        <span>الملف</span>
+                        <span>عرض التفاصيل</span>
                         <ArrowUpRight className="w-3.5 h-3.5" />
                       </button>
 
@@ -563,7 +831,7 @@ export const FocusView: React.FC<FocusViewProps> = ({
 
             {/* Pagination Controls */}
             {totalPages > 1 && (
-              <div className="flex items-center justify-between px-5 py-3 border-t border-[#27272A] bg-[#141416] text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 sm:px-5 py-3 border-t border-[#27272A] bg-[#141416] text-xs">
                 <span className="text-[#A1A1AA]">
                   الصفحة <strong className="text-[#FAFAFA] font-mono">{safePage}</strong> من <strong className="text-[#FAFAFA] font-mono">{totalPages}</strong>
                 </span>
@@ -590,6 +858,17 @@ export const FocusView: React.FC<FocusViewProps> = ({
           </div>
         )}
       </div>
+
+      <ConfirmationModal
+        isOpen={!!pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+        onConfirm={() => pendingConfirm?.onConfirm()}
+        title={pendingConfirm?.title || ''}
+        message={pendingConfirm?.message || ''}
+        confirmText={pendingConfirm?.confirmText || 'تأكيد'}
+        cancelText="إلغاء"
+        variant="danger"
+      />
     </section>
   );
 };

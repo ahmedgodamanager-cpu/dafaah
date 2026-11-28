@@ -1,8 +1,19 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { Client, DailyActivation } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { isManagerUser, resolveEffectiveRole } from '../utils/userStatusUtils';
 import { COMPANY_OPTIONS } from '../data/initialClients';
 import { getDaysDifference, getRemainingContractDays } from '../utils/dateUtils';
+import {
+  computePerClientMonthlyReports,
+  buildMonthlyReportCsv,
+  buildMonthlyReportJson,
+  getNextMonthYear,
+  getPreviousMonthYear,
+} from '../utils/monthlyReportUtils';
+import { triggerTextFileDownload } from '../utils/exportSanitizer';
+import { writeAuditLog } from '../utils/auditLog';
+import toast from 'react-hot-toast';
 import { 
   BarChart, 
   Bar, 
@@ -34,14 +45,26 @@ import {
   ArrowUpRight, 
   Clock, 
   ChevronLeft,
+  ChevronRight,
+  Download,
+  PauseCircle,
   PieChart as PieChartIcon,
   Palette,
   Search,
   Megaphone,
   Share2,
   Sparkles,
-  Zap
+  Zap,
+  X
 } from 'lucide-react';
+import { matchesArabicQuery } from '../utils/searchUtils';
+import { EmptyStateCard } from './LoadingSkeletons';
+import {
+  WAITING_APPROVAL_EMPTY_STATE_AR,
+  filterClientsByDepartmentScope,
+  filterReportRowsByDepartmentScope,
+  isPendingOrUnassignedDepartmentUser,
+} from '../utils/departmentScope';
 
 interface MonthlyReportsViewProps {
   clients: Client[];
@@ -112,15 +135,131 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
   clients,
   onSelectClient
 }) => {
-  const { profile } = useAuth();
+  const { user, profile, claimRole } = useAuth();
+  const isManagerView = isManagerUser(user, profile, claimRole);
   const currentDate = new Date();
   const [selectedYear, setSelectedYear] = useState<number>(currentDate.getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<number>(currentDate.getMonth() + 1); // 1-indexed (1..12)
+  const [selectedCompany, setSelectedCompany] = useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
   const [isExporting, setIsExporting] = useState(false);
   const reportRef = useRef<HTMLDivElement>(null);
 
+  const isPendingDeptUser = useMemo(
+    () => isPendingOrUnassignedDepartmentUser(profile, clients),
+    [profile, clients]
+  );
+
+  const activeClientsList = useMemo(
+    () => filterClientsByDepartmentScope(clients.filter(c => !c.isDeleted), profile),
+    [clients, profile]
+  );
+
+  const scopedClients = useMemo(() => {
+    return activeClientsList.filter(c => {
+      if (selectedCompany !== 'all' && (c.companyName || 'بدون شركة') !== selectedCompany) {
+        return false;
+      }
+      if (searchQuery.trim()) {
+        return matchesArabicQuery(searchQuery, [
+          c.clientName,
+          c.code,
+          c.companyName,
+          c.groupName,
+          c.contract,
+        ]);
+      }
+      return true;
+    });
+  }, [activeClientsList, selectedCompany, searchQuery]);
+
+  const isCurrentMonthSelected =
+    selectedYear === currentDate.getFullYear() && selectedMonth === currentDate.getMonth() + 1;
+
+  const activeFilterCount =
+    (selectedCompany !== 'all' ? 1 : 0) +
+    (searchQuery.trim() ? 1 : 0) +
+    (!isCurrentMonthSelected ? 1 : 0);
+
+  const handleClearFilters = () => {
+    setSelectedCompany('all');
+    setSearchQuery('');
+    setSelectedYear(currentDate.getFullYear());
+    setSelectedMonth(currentDate.getMonth() + 1);
+  };
+
   const handleExportPDF = () => {
     window.print();
+  };
+
+  const perClientMonthlyRows = useMemo(
+    () =>
+      filterReportRowsByDepartmentScope(
+        computePerClientMonthlyReports(scopedClients, selectedYear, selectedMonth),
+        profile
+      ),
+    [scopedClients, selectedYear, selectedMonth, profile]
+  );
+
+  const handlePrevMonth = () => {
+    const prev = getPreviousMonthYear(selectedYear, selectedMonth);
+    setSelectedYear(prev.year);
+    setSelectedMonth(prev.month);
+  };
+
+  const handleNextMonth = () => {
+    const next = getNextMonthYear(selectedYear, selectedMonth);
+    setSelectedYear(next.year);
+    setSelectedMonth(next.month);
+  };
+
+  const handleExportMonthlyCsv = async () => {
+    try {
+      const { csv, count, fileName } = buildMonthlyReportCsv(perClientMonthlyRows, {
+        year: selectedYear,
+        month: selectedMonth,
+      });
+      triggerTextFileDownload(csv, fileName, 'text/csv;charset=utf-8;');
+      const role = resolveEffectiveRole(claimRole, profile?.role).role;
+      await writeAuditLog({
+        actorUid: user?.uid || 'unknown',
+        actorEmail: user?.email || profile?.email || '',
+        actorRole: role,
+        action: 'export',
+        clientId: 'system',
+        clientName: 'التقرير الشهري للعملاء',
+        field: `monthly_report_csv (${selectedYear}-${String(selectedMonth).padStart(2, '0')});rows:${count}`,
+        department: 'عام',
+      });
+      toast.success(`تم تصدير التقرير الشهري (${count} عميل) بصيغة CSV خالية من بيانات الدخول.`);
+    } catch {
+      toast.error('تعذر تصدير ملف CSV للتقرير الشهري.');
+    }
+  };
+
+  const handleExportMonthlyJson = async () => {
+    try {
+      const role = resolveEffectiveRole(claimRole, profile?.role).role;
+      const { json, count, fileName } = buildMonthlyReportJson(perClientMonthlyRows, {
+        year: selectedYear,
+        month: selectedMonth,
+        exportedByRole: role,
+      });
+      triggerTextFileDownload(json, fileName, 'application/json;charset=utf-8;');
+      await writeAuditLog({
+        actorUid: user?.uid || 'unknown',
+        actorEmail: user?.email || profile?.email || '',
+        actorRole: role,
+        action: 'export',
+        clientId: 'system',
+        clientName: 'التقرير الشهري للعملاء',
+        field: `monthly_report_json (${selectedYear}-${String(selectedMonth).padStart(2, '0')});rows:${count}`,
+        department: 'عام',
+      });
+      toast.success(`تم تصدير التقرير الشهري (${count} عميل) بصيغة JSON خالية من بيانات الدخول.`);
+    } catch {
+      toast.error('تعذر تصدير ملف JSON للتقرير الشهري.');
+    }
   };
 
   // Filter keys helper YYYY-MM
@@ -132,18 +271,18 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
 
   // 1. Filter New Clients for Selected Month
   const newClientsInMonth = useMemo(() => {
-    return clients.filter(c => {
+    return scopedClients.filter(c => {
       const start = c.startDate || c.createdAt;
       return start && start.startsWith(selectedMonthStr);
     });
-  }, [clients, selectedMonthStr]);
+  }, [scopedClients, selectedMonthStr]);
 
   const newClientsPrevMonth = useMemo(() => {
-    return clients.filter(c => {
+    return scopedClients.filter(c => {
       const start = c.startDate || c.createdAt;
       return start && start.startsWith(prevMonthStr);
     });
-  }, [clients, prevMonthStr]);
+  }, [scopedClients, prevMonthStr]);
 
   // 2. Filter Completed & Total Tasks for Selected Month
   const { completedTasksInMonth, totalTasksDueInMonth, allCompletedTasksList } = useMemo(() => {
@@ -151,7 +290,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
     let dueCount = 0;
     const completedList: { client: Client; taskTitle: string; category: string; date: string }[] = [];
 
-    clients.forEach(client => {
+    scopedClients.forEach(client => {
       client.tasks.forEach(task => {
         const taskMonth = task.completedAt ? task.completedAt.substring(0, 7) : task.dueDate ? task.dueDate.substring(0, 7) : '';
         if (taskMonth === selectedMonthStr) {
@@ -174,12 +313,12 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       totalTasksDueInMonth: dueCount,
       allCompletedTasksList: completedList
     };
-  }, [clients, selectedMonthStr]);
+  }, [scopedClients, selectedMonthStr]);
 
   // 3. Filter Daily Activations in Selected Month & Previous Month
   const activationsInMonth = useMemo(() => {
     const list: { client: Client; act: DailyActivation }[] = [];
-    clients.forEach(client => {
+    scopedClients.forEach(client => {
       client.dailyActivations?.forEach(act => {
         if (act.date && act.date.startsWith(selectedMonthStr)) {
           list.push({ client, act });
@@ -187,11 +326,11 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       });
     });
     return list;
-  }, [clients, selectedMonthStr]);
+  }, [scopedClients, selectedMonthStr]);
 
   const activationsInPrevMonth = useMemo(() => {
     let count = 0;
-    clients.forEach(client => {
+    scopedClients.forEach(client => {
       client.dailyActivations?.forEach(act => {
         if (act.date && act.date.startsWith(prevMonthStr)) {
           count++;
@@ -199,12 +338,12 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       });
     });
     return count;
-  }, [clients, prevMonthStr]);
+  }, [scopedClients, prevMonthStr]);
 
   // Tasks in previous month for comparison
   const completedTasksPrevMonth = useMemo(() => {
     let count = 0;
-    clients.forEach(client => {
+    scopedClients.forEach(client => {
       client.tasks.forEach(task => {
         const taskMonth = task.completedAt ? task.completedAt.substring(0, 7) : task.dueDate ? task.dueDate.substring(0, 7) : '';
         if (taskMonth === prevMonthStr && task.completed) {
@@ -213,12 +352,12 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       });
     });
     return count;
-  }, [clients, prevMonthStr]);
+  }, [scopedClients, prevMonthStr]);
 
   // 4. Company Performance Breakdown Chart Data
   const companyData = useMemo(() => {
     return COMPANY_OPTIONS.map(comp => {
-      const compClients = clients.filter(c => c.companyName === comp);
+      const compClients = scopedClients.filter(c => c.companyName === comp);
       const newClients = compClients.filter(c => (c.startDate || c.createdAt || '').startsWith(selectedMonthStr)).length;
       
       let compCompletedTasks = 0;
@@ -241,7 +380,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
         'إجمالي التكليفات': compTotalTasks
       };
     });
-  }, [clients, selectedMonthStr]);
+  }, [scopedClients, selectedMonthStr]);
 
   // 5. Daily Activity Timeline Chart Data (Days 1 to 31)
   const dailyTimelineData = useMemo(() => {
@@ -252,7 +391,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       const dayStr = `${selectedMonthStr}-${String(d).padStart(2, '0')}`;
       
       let tasksCount = 0;
-      clients.forEach(c => {
+      scopedClients.forEach(c => {
         c.tasks.forEach(t => {
           if (t.completed && (t.completedAt === dayStr || (!t.completedAt && t.dueDate === dayStr))) {
             tasksCount++;
@@ -261,7 +400,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       });
 
       let activationsCount = 0;
-      clients.forEach(c => {
+      scopedClients.forEach(c => {
         c.dailyActivations?.forEach(a => {
           if (a.date === dayStr) activationsCount++;
         });
@@ -275,7 +414,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
     }
 
     return data;
-  }, [clients, selectedMonthStr, selectedYear, selectedMonth]);
+  }, [scopedClients, selectedMonthStr, selectedYear, selectedMonth]);
 
   // 6. Contract Types Breakdown for New Clients
   const contractTypesData = useMemo(() => {
@@ -298,7 +437,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
     let delayed = 0;
     let pending = 0;
 
-    clients.forEach(client => {
+    scopedClients.forEach(client => {
       client.tasks.forEach(task => {
         const taskMonth = task.completedAt ? task.completedAt.substring(0, 7) : task.dueDate ? task.dueDate.substring(0, 7) : '';
         if (taskMonth === selectedMonthStr) {
@@ -319,7 +458,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       { name: 'قيد التنفيذ', value: pending, fill: '#A78BFA' },
       { name: 'متأخرة', value: delayed, fill: '#F43F5E' },
     ];
-  }, [clients, selectedMonthStr]);
+  }, [scopedClients, selectedMonthStr]);
 
   // 8. Weekly Task Completion per User (Chart Data)
   const weeklyUserCompletionData = useMemo(() => {
@@ -333,7 +472,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
 
     const usersSet = new Set<string>();
 
-    clients.forEach(client => {
+    scopedClients.forEach(client => {
       client.tasks.forEach(task => {
         if (task.completed && task.completedAt && task.completedAt.startsWith(selectedMonthStr)) {
           const user = task.createdBy || 'مستخدم غير محدد';
@@ -367,12 +506,12 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       data: finalData,
       users: usersArray
     };
-  }, [clients, selectedMonthStr]);
+  }, [scopedClients, selectedMonthStr]);
 
   // 9. Client Status Distribution
   const clientStatusData = useMemo(() => {
     const statusCounts: Record<string, number> = {};
-    clients.forEach(c => {
+    scopedClients.forEach(c => {
        statusCounts[c.caseStatus] = (statusCounts[c.caseStatus] || 0) + 1;
     });
     
@@ -390,7 +529,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
       value,
       fill: colors[name] || '#6366F1' 
     }));
-  }, [clients]);
+  }, [scopedClients]);
 
   // Growth rates calculation
   const clientGrowthDiff = newClientsInMonth.length - newClientsPrevMonth.length;
@@ -402,10 +541,21 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
     ? Math.round((completedTasksInMonth / totalTasksDueInMonth) * 100) 
     : 100;
 
-  const totalClientsCount = clients.length;
-  const activeClientsCount = clients.filter(c => c.caseStatus === 'نشط').length;
-  const holdClientsCount = clients.filter(c => c.caseStatus === 'hold').length;
-  const lostClientsCount = clients.filter(c => c.isLost || (c.endDate && getRemainingContractDays(c) < 0)).length;
+  const totalClientsCount = scopedClients.length;
+  const activeClientsCount = scopedClients.filter(c => c.caseStatus === 'نشط').length;
+  const holdClientsCount = scopedClients.filter(c => c.caseStatus === 'hold').length;
+  const lostClientsCount = scopedClients.filter(c => c.isLost || (c.endDate && getRemainingContractDays(c) < 0)).length;
+
+  if (isPendingDeptUser) {
+    return (
+      <div className="py-6" dir="rtl">
+        <EmptyStateCard
+          title={WAITING_APPROVAL_EMPTY_STATE_AR}
+          description="لا توجد تقارير شهرية متاحة قبل اعتماد المدير لصلاحية قسمك والعملاء المخصّصين لك."
+        />
+      </div>
+    );
+  }
 
   return (
     <div ref={reportRef} className="space-y-6 pb-12 animate-fadeIn">
@@ -419,10 +569,10 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
             </div>
             <div>
               <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                {(profile?.role === 'admin' || profile?.role === 'account_manager_head' || profile?.role === 'manager') ? 'إحصائيات الشركات (إجمالي العملاء)' : 'الشركات الخاصة بك (عدد عملائك)'}
+                {isManagerView ? 'إحصائيات الشركات (إجمالي العملاء)' : 'الشركات الخاصة بك (عدد عملائك)'}
               </h2>
               <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-                {(profile?.role === 'admin' || profile?.role === 'account_manager_head' || profile?.role === 'manager') ? 'إجمالي العملاء المسجلين في كل شركة عبر النظام' : 'العملاء المسندين إليك أو قمت بإنشائهم في كل شركة'}
+                {isManagerView ? 'إجمالي العملاء المسجلين في كل شركة عبر النظام' : 'العملاء المسندين إليك أو قمت بإنشائهم في كل شركة'}
               </p>
             </div>
           </div>
@@ -430,7 +580,7 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
         
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
           {COMPANY_OPTIONS.map((cName) => {
-            const count = clients.filter(c => (c.companyName || 'بدون شركة') === cName).length;
+            const count = activeClientsList.filter(c => (c.companyName || 'بدون شركة') === cName).length;
             
             return (
               <div
@@ -519,8 +669,28 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
             </div>
           </div>
 
-          {/* Prominent Action Buttons: Primary (Export PDF) & Secondary (Print) */}
-          <div data-html2canvas-ignore="true" className="flex items-center gap-2.5 shrink-0">
+          {/* Prominent Action Buttons: Sanitized CSV/JSON, PDF & Print */}
+          <div data-html2canvas-ignore="true" className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleExportMonthlyCsv()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-bold rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white shadow-xs transition-all duration-200 cursor-pointer"
+              title="تصدير التقرير الشهري للعملاء بصيغة CSV (خالي من أي بيانات دخول)"
+            >
+              <Download className="w-4 h-4" />
+              <span>تصدير CSV</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleExportMonthlyJson()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-bold rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#18181B] dark:hover:bg-[#27272A] text-slate-800 dark:text-[#FAFAFA] border border-slate-300/80 dark:border-[#27272A] shadow-xs active:scale-95 transition-all duration-200 cursor-pointer"
+              title="تصدير التقرير الشهري للعملاء بصيغة JSON (خالي من أي بيانات دخول)"
+            >
+              <Download className="w-4 h-4 text-emerald-500" />
+              <span>تصدير JSON</span>
+            </button>
+
             {/* Primary Button: Export PDF */}
             <button
               onClick={handleExportPDF}
@@ -550,14 +720,48 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
 
         {/* Filters & Month Selector */}
         <div data-html2canvas-ignore="true" className="flex items-center gap-2 flex-wrap border-t lg:border-t-0 lg:border-r border-slate-200 dark:border-[#27272A] pt-3 lg:pt-0 lg:pr-4">
-          
-          {/* Month Selector */}
-          <div className="flex items-center gap-1.5 bg-[var(--surface-hover)] p-1.5 rounded-xl border border-[var(--border)]">
-            <Calendar className="w-4 h-4 text-indigo-500 mr-1" />
+          {/* Search input */}
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="بحث بالعميل أو الكود..."
+              className="pr-8 pl-3 py-1.5 text-xs bg-[var(--surface-hover)] border border-[var(--border)] rounded-xl text-[var(--text)] placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 w-44"
+            />
+          </div>
+
+          {/* Company Filter */}
+          <select
+            value={selectedCompany}
+            onChange={(e) => setSelectedCompany(e.target.value)}
+            aria-label="تصفية حسب الشركة"
+            className="bg-[var(--surface-hover)] border border-[var(--border)] text-xs font-bold text-[var(--text)] rounded-xl py-1.5 px-3 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
+          >
+            <option value="all" className="bg-[var(--surface)]">كل الشركات</option>
+            {COMPANY_OPTIONS.map((comp) => (
+              <option key={comp} value={comp} className="bg-[var(--surface)]">{comp}</option>
+            ))}
+          </select>
+
+          {/* Month Selector with Prev / Next Navigation */}
+          <div className="flex items-center gap-1 bg-[var(--surface-hover)] p-1 rounded-xl border border-[var(--border)]">
+            <button
+              type="button"
+              onClick={handlePrevMonth}
+              aria-label="الشهر السابق"
+              title="الشهر السابق"
+              className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-indigo-600 hover:bg-[var(--surface)] transition-colors cursor-pointer"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+            <Calendar className="w-4 h-4 text-indigo-500 mr-0.5" />
             <select
               value={selectedMonth}
               onChange={(e) => setSelectedMonth(Number(e.target.value))}
-              className="bg-transparent text-xs font-bold text-[var(--text)] focus:outline-none cursor-pointer py-1 pl-2"
+              aria-label="اختيار الشهر"
+              className="bg-transparent text-xs font-bold text-[var(--text)] focus:outline-none cursor-pointer py-1 pl-1"
             >
               {ARABIC_MONTHS.map((mName, idx) => (
                 <option key={idx + 1} value={idx + 1} className="bg-[var(--surface)] text-[var(--text)]">
@@ -569,16 +773,28 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
             <select
               value={selectedYear}
               onChange={(e) => setSelectedYear(Number(e.target.value))}
+              aria-label="اختيار السنة"
               className="bg-transparent text-xs font-bold text-[var(--text)] focus:outline-none cursor-pointer py-1 border-r border-[var(--border)] pr-2"
             >
-              <option value={2026} className="bg-[var(--surface)]">2026</option>
               <option value={2025} className="bg-[var(--surface)]">2025</option>
+              <option value={2026} className="bg-[var(--surface)]">2026</option>
               <option value={2027} className="bg-[var(--surface)]">2027</option>
+              <option value={2028} className="bg-[var(--surface)]">2028</option>
             </select>
+            <button
+              type="button"
+              onClick={handleNextMonth}
+              aria-label="الشهر التالي"
+              title="الشهر التالي"
+              className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-indigo-600 hover:bg-[var(--surface)] transition-colors cursor-pointer"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
           </div>
 
           {/* Quick Filter: Current Month */}
           <button
+            type="button"
             onClick={() => {
               setSelectedYear(currentDate.getFullYear());
               setSelectedMonth(currentDate.getMonth() + 1);
@@ -587,7 +803,141 @@ export const MonthlyReportsView: React.FC<MonthlyReportsViewProps> = ({
           >
             الشهر الحالي
           </button>
+
+          {activeFilterCount > 0 && (
+            <>
+              <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-600 dark:text-indigo-300 text-[11px] font-bold tabular-nums">
+                الفلاتر النشطة: {activeFilterCount}
+              </span>
+              <button
+                type="button"
+                onClick={handleClearFilters}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-rose-600 dark:text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 rounded-xl transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>مسح الفلاتر</span>
+              </button>
+            </>
+          )}
         </div>
+      </div>
+
+      {scopedClients.length === 0 && activeFilterCount > 0 && (
+        <EmptyStateCard
+          icon={<PieChartIcon className="w-6 h-6" />}
+          title="لا توجد نتائج مطابقة"
+          description="لم يتم العثور على عملاء يطابقون الشركة أو كلمة البحث المحددة في التقرير."
+          actionLabel="مسح الفلاتر"
+          onAction={handleClearFilters}
+        />
+      )}
+
+      {/* Phase 7: Per-Client Monthly Report Table (Credential-Free) */}
+      <div className="bg-[var(--surface)] p-5 rounded-2xl border border-slate-200/80 dark:border-[#27272A] shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-200/80 dark:border-[#27272A]">
+          <div>
+            <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+              <FileText className="w-4 h-4 text-indigo-500" />
+              <span>
+                التقرير الشهري المفصّل لكل عميل ({ARABIC_MONTHS[selectedMonth - 1].split(' ')[0]} {selectedYear})
+              </span>
+            </h2>
+            <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+              المهام المكتملة خلال الشهر، المتأخرة بنهاية الشهر، المستحقة الشهر القادم، الالتزام بالـ SLA، ومدة التعليق (بدون أي بيانات دخول)
+            </p>
+          </div>
+          <span className="text-xs font-bold text-indigo-600 dark:text-indigo-300 bg-indigo-500/10 border border-indigo-500/30 px-3 py-1 rounded-xl self-start sm:self-auto tabular-nums">
+            {perClientMonthlyRows.length} عميل
+          </span>
+        </div>
+
+        {perClientMonthlyRows.length === 0 ? (
+          <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+            لا توجد بيانات عملاء لعرض التقرير الشهري ضمن الفلتر المحدد.
+          </div>
+        ) : (
+          <div className="overflow-x-auto rounded-xl border border-slate-200/80 dark:border-[#27272A]">
+            <table className="w-full text-xs text-right border-collapse">
+              <thead>
+                <tr className="bg-slate-50 dark:bg-[#09090B] text-[var(--text-muted)] border-b border-slate-200/80 dark:border-[#27272A]">
+                  <th className="py-3 px-3.5 font-bold whitespace-nowrap">العميل</th>
+                  <th className="py-3 px-3.5 font-bold whitespace-nowrap">المكتمل بالشهر</th>
+                  <th className="py-3 px-3.5 font-bold whitespace-nowrap">المتأخر بنهاية الشهر</th>
+                  <th className="py-3 px-3.5 font-bold whitespace-nowrap">المستحق الشهر القادم</th>
+                  <th className="py-3 px-3.5 font-bold whitespace-nowrap">SLA الشهر</th>
+                  <th className="py-3 px-3.5 font-bold whitespace-nowrap">مدة التعليق (Hold)</th>
+                  <th className="py-3 px-3.5 font-bold min-w-[240px]">ملخص الحالة الشهري</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/70 dark:divide-[#27272A]">
+                {perClientMonthlyRows.map((row) => (
+                  <tr
+                    key={row.clientId}
+                    className="hover:bg-slate-50/80 dark:hover:bg-[#18181B]/80 transition-colors"
+                  >
+                    <td className="py-3 px-3.5 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => onSelectClient(row.clientId)}
+                        className="text-right group cursor-pointer"
+                      >
+                        <div className="font-bold text-slate-900 dark:text-white group-hover:text-indigo-500 transition-colors">
+                          {row.clientName}
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)] font-mono">
+                          {row.clientCode} • {row.companyName}
+                        </div>
+                      </button>
+                    </td>
+                    <td className="py-3 px-3.5 font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
+                      {row.completedInMonth}
+                    </td>
+                    <td className="py-3 px-3.5 font-black tabular-nums">
+                      <span
+                        className={
+                          row.overdueAtMonthEnd > 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-slate-500'
+                        }
+                      >
+                        {row.overdueAtMonthEnd}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3.5 font-bold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                      {row.dueNextMonth}
+                    </td>
+                    <td className="py-3 px-3.5 whitespace-nowrap tabular-nums">
+                      <span
+                        className={`px-2 py-0.5 rounded-lg font-bold border ${
+                          row.slaPercent >= 90
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                            : row.slaPercent >= 75
+                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                              : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        {row.slaPercent}%
+                      </span>
+                    </td>
+                    <td className="py-3 px-3.5 whitespace-nowrap">
+                      {row.holdDaysInMonth > 0 || row.isClientOnHold || row.onHoldTasksCount > 0 ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 font-semibold text-[11px]">
+                          <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span>{row.holdDurationLabelAr}</span>
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-[var(--text-muted)]">لا يوجد تعليق</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-3.5 text-[11px] text-slate-700 dark:text-slate-300 leading-relaxed">
+                      {row.statusSummaryAr}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Top Cards Grid - Modern Dark SaaS Styling */}

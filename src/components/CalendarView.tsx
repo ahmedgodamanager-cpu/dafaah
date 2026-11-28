@@ -1,7 +1,15 @@
-import React, { useState, useMemo } from 'react';
-import { Client } from '../types';
+import React, { useState, useMemo, useEffect } from 'react';
+import { Client, TaskCategory } from '../types';
 import { ChevronRight, ChevronLeft, Calendar as CalendarIcon, X, Clock, CheckCircle2 } from 'lucide-react';
 import { parseDate } from '../utils/dateUtils';
+import { useAuth } from '../context/AuthContext';
+import { EmptyStateCard } from './LoadingSkeletons';
+import {
+  WAITING_APPROVAL_EMPTY_STATE_AR,
+  filterCalendarEventsByDepartmentScope,
+  filterClientsByDepartmentScope,
+  isPendingOrUnassignedDepartmentUser,
+} from '../utils/departmentScope';
 
 interface CalendarViewProps {
   clients: Client[];
@@ -16,13 +24,29 @@ interface CalendarEvent {
   title: string;
   clientName: string;
   clientId: string;
+  client?: Client;
+  category?: TaskCategory;
   completed?: boolean;
 }
 
 export function CalendarView({ clients, onSelectClient }: CalendarViewProps) {
+  const { profile } = useAuth();
+  const isPendingDeptUser = useMemo(
+    () => isPendingOrUnassignedDepartmentUser(profile, clients),
+    [profile, clients]
+  );
   const [currentDate, setCurrentDate] = useState(new Date());
   // Selected day for viewing all events modal
   const [selectedDayEvents, setSelectedDayEvents] = useState<{ day: number; events: CalendarEvent[] } | null>(null);
+
+  useEffect(() => {
+    if (!selectedDayEvents) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedDayEvents(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedDayEvents]);
 
   const prevMonth = () => setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() - 1, 1));
   const nextMonth = () => setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 1));
@@ -37,8 +61,12 @@ export function CalendarView({ clients, onSelectClient }: CalendarViewProps) {
 
   const events = useMemo(() => {
     const allEvents: CalendarEvent[] = [];
-    
-    clients.forEach(client => {
+    const scopedClients = filterClientsByDepartmentScope(
+      clients.filter(c => !c.isDeleted),
+      profile
+    );
+
+    scopedClients.forEach(client => {
       // Contract end dates
       const endDate = parseDate(client.endDate);
       if (endDate) {
@@ -50,11 +78,12 @@ export function CalendarView({ clients, onSelectClient }: CalendarViewProps) {
           title: 'نهاية العقد',
           clientName: client.clientName,
           clientId: client.id,
+          client,
         });
       }
 
       // Tasks due dates
-      client.tasks.forEach(task => {
+      (client.tasks || []).forEach(task => {
         const dueDate = parseDate(task.dueDate);
         if (dueDate) {
           allEvents.push({
@@ -65,14 +94,16 @@ export function CalendarView({ clients, onSelectClient }: CalendarViewProps) {
             title: task.title,
             clientName: client.clientName,
             clientId: client.id,
+            client,
+            category: task.category,
             completed: task.completed,
           });
         }
       });
     });
-    
-    return allEvents;
-  }, [clients]);
+
+    return filterCalendarEventsByDepartmentScope(allEvents, profile);
+  }, [clients, profile]);
 
   // Build grid
   const gridDays: (number | null)[] = [];
@@ -98,6 +129,17 @@ export function CalendarView({ clients, onSelectClient }: CalendarViewProps) {
     }
     return 'bg-[#6366F1]/15 text-[#6366F1] border-[#6366F1]/25 hover:bg-[#6366F1]/25';
   };
+
+  if (isPendingDeptUser) {
+    return (
+      <div className="py-6" dir="rtl">
+        <EmptyStateCard
+          title={WAITING_APPROVAL_EMPTY_STATE_AR}
+          description="لا توجد مواعيد مجدولة للعرض قبل اعتماد المدير لصلاحية قسمك والعملاء المخصّصين لك."
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="bg-[#18181B] rounded-2xl border border-[#27272A] shadow-xs overflow-hidden flex flex-col min-h-[640px]" dir="rtl">
@@ -153,6 +195,20 @@ export function CalendarView({ clients, onSelectClient }: CalendarViewProps) {
         </div>
       </div>
       
+      {/* Empty month notice */}
+      {events.filter(e => e.month === currentDate.getMonth() && e.year === currentDate.getFullYear()).length === 0 && (
+        <div className="px-5 py-3 bg-[#141416] border-b border-[#27272A] flex items-center justify-between gap-3 text-xs text-[#A1A1AA]">
+          <span>لا توجد مهام أو استحقاقات عقود مجدولة في {monthNames[currentDate.getMonth()]} {currentDate.getFullYear()}.</span>
+          <button
+            type="button"
+            onClick={today}
+            className="px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-bold hover:bg-indigo-500/25 transition-colors cursor-pointer"
+          >
+            العودة للشهر الحالي
+          </button>
+        </div>
+      )}
+
       {/* Calendar Grid */}
       <div className="flex-1 overflow-x-auto overflow-y-auto flex flex-col p-4 bg-[#09090B]">
         <div className="grid grid-cols-7 min-w-[750px] gap-px bg-[#27272A] rounded-xl overflow-hidden border border-[#27272A]">

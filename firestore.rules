@@ -2,24 +2,39 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Auth & Identity helpers
+    // =========================================================================
+    // PHASE 1 SECURITY ARCHITECTURE
+    // =========================================================================
+    // 1. NO HARD-CODED SUPER-ADMIN EMAIL:
+    //    All access checks are role-based. No e-mail address grants privilege.
+    //
+    // 2. CUSTOM CLAIMS FIRST WITH TRANSITION FALLBACK:
+    //    effectiveRole() reads the Firebase Auth Custom Claim `request.auth.token.role`
+    //    first. While Custom Claims assignment is still pending for existing accounts,
+    //    it falls back to the `users/{uid}` Firestore document `role` field and maps
+    //    legacy values ('account_manager_head'/'manager' -> 'department_head',
+    //    'member'/'user' -> 'employee'). Once Custom Claims are assigned to all users,
+    //    the Firestore document fallback can be retired.
+    //
+    // 3. CIPHERTEXT-ONLY CREDENTIALS & SERVER-ONLY CREDENTIAL WRITES:
+    //    Plaintext passwords must NEVER appear in Firestore after migration.
+    //    Browser clients are strictly denied from creating or modifying the `credentials`
+    //    field on `clients/{clientId}`. All credential writes go through Express
+    //    (`POST /api/credentials/encrypt`), which encrypts passwords with AES-256-GCM
+    //    (key in Secret Manager) and writes ciphertext via Firebase Admin SDK.
+    //
+    // 4. SOFT-DELETE ONLY & APPEND-ONLY AUDIT LOG:
+    //    Hard deletion of `clients/{clientId}` is denied for all browser clients.
+    //    Admins soft-delete clients (`isDeleted: true`) and restore them in the Archive.
+    //    `auditLogs` is append-only (create for active staff, read Admin-only, never update/delete).
+    //
+    // IMPORTANT: Every document field below is read with `.get(name, default)`.
+    // Reading a missing field directly in Firestore Rules causes an evaluation error
+    // that denies the request.
+    // =========================================================================
+
     function isSignedIn() {
       return request.auth != null;
-    }
-
-    // IMPORTANT: every field below is read with .get(name, default). In Security Rules, reading a
-    // field that a document does not have (e.g. data.disabled when there is no `disabled` field) is an
-    // evaluation ERROR, and an error denies the request. The old checks read `disabled` directly, and
-    // no profile has that field, so every account except the super admin was denied everything:
-    // members saw no clients, not even the ones transferred to them.
-
-    // Must stay identical to SUPER_ADMIN_EMAIL in src/utils/userStatusUtils.ts
-    // The e-mail must be verified (Google accounts always are); otherwise anyone could create an
-    // e-mail/password account with this address and get full access.
-    function isSuperAdmin() {
-      return isSignedIn() &&
-        request.auth.token.get('email', '') == 'ahmedgoda.manager@gmail.com' &&
-        request.auth.token.get('email_verified', false) == true;
     }
 
     function userDocExists() {
@@ -30,8 +45,17 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
-    // A profile is suspended or pending if it specifies a suspended/pending role, status, or flag.
-    // A missing field counts as "not set" (it used to make the whole check fail).
+    // Maps legacy role strings to the Phase 1 canonical role model.
+    function mapLegacyRole(rawRole) {
+      return rawRole == 'admin' ? 'admin'
+        : (rawRole in ['account_manager_head', 'manager', 'department_head']) ? 'department_head'
+        : rawRole == 'account_manager' ? 'account_manager'
+        : (rawRole in ['member', 'user', 'employee']) ? 'employee'
+        : rawRole == 'client_portal' ? 'client_portal'
+        : 'pending';
+    }
+
+    // A profile is suspended or pending if it carries any suspended/pending role, status, or flag.
     function isSuspendedProfile(userProfile) {
       return (userProfile.get('role', '') in ['pending', 'suspended', 'disabled', 'stopped']) ||
         (userProfile.get('status', '') in ['pending', 'suspended', 'disabled', 'inactive']) ||
@@ -41,111 +65,248 @@ service cloud.firestore {
     }
 
     function isSuspendedUser() {
-      return isSignedIn() && !isSuperAdmin() && userDocExists() && isSuspendedProfile(getUserData());
+      return isSignedIn() && userDocExists() && isSuspendedProfile(getUserData());
     }
 
-    // Active staff: authenticated, not suspended, and holds a valid staff role.
-    // Must stay identical to ACTIVE_ROLES in src/utils/userStatusUtils.ts
-    function isActiveStaff() {
-      return isSignedIn() && (
-        isSuperAdmin() || (
-          userDocExists() &&
-          !isSuspendedProfile(getUserData()) &&
-          (getUserData().get('role', '') in ['admin', 'account_manager_head', 'member', 'user', 'manager', 'account_manager'])
-        )
-      );
+    // Custom Claim `role` first; fallback to `users/{uid}` document `role` during transition.
+    function effectiveRole() {
+      return !isSignedIn() ? 'pending'
+        : (request.auth.token.get('role', '') != '')
+          ? mapLegacyRole(request.auth.token.get('role', ''))
+          : (userDocExists() && !isSuspendedProfile(getUserData()))
+            ? mapLegacyRole(getUserData().get('role', 'pending'))
+            : 'pending';
     }
 
-    // Admin privileges: super admin or approved administrator
+    function isNotSuspended() {
+      return isSignedIn() && !isSuspendedUser();
+    }
+
     function isAdmin() {
-      return isSignedIn() && (
-        isSuperAdmin() || (
-          userDocExists() &&
-          !isSuspendedProfile(getUserData()) &&
-          (getUserData().get('role', '') == 'admin')
-        )
-      );
+      return isNotSuspended() && effectiveRole() == 'admin';
     }
 
-    // USERS COLLECTION:
-    // - Individual users can read their own user record to load their profile/status in AuthContext
-    // - Active staff and admins can read individual user records
-    // - Listing all users is strictly restricted to active staff/admin (denied to suspended users)
-    // - A new user can create ONLY their own record and ONLY as 'pending' (waiting for an admin).
-    //   Previously any signed-in Google account could create its own record with role 'admin'.
-    // - Only Admins can modify roles/statuses; active users can only update their own non-privileged fields
+    function isAccountManager() {
+      return isNotSuspended() && effectiveRole() == 'account_manager';
+    }
+
+    function isDepartmentHead() {
+      return isNotSuspended() && effectiveRole() == 'department_head';
+    }
+
+    function isEmployee() {
+      return isNotSuspended() && effectiveRole() == 'employee';
+    }
+
+    function isClientPortal() {
+      return isNotSuspended() && effectiveRole() == 'client_portal';
+    }
+
+    // Scoped client ID for a signed-in `client_portal` user (Custom Claim first, user doc fallback).
+    function portalClientId() {
+      return !isClientPortal() ? ''
+        : (request.auth.token.get('clientId', '') != '')
+          ? request.auth.token.get('clientId', '')
+          : (userDocExists() ? getUserData().get('clientId', '') : '');
+    }
+
+    function isOwnPortalClient(clientId) {
+      return isClientPortal() && portalClientId() != '' && portalClientId() == clientId;
+    }
+
+    // Active staff roles: must stay aligned with ACTIVE_ROLES in src/utils/userStatusUtils.ts
+    function isActiveStaff() {
+      return isAdmin() || isAccountManager() || isDepartmentHead() || isEmployee();
+    }
+
+    function isAdminOrAccountManager() {
+      return isAdmin() || isAccountManager();
+    }
+
+    // Full CRM client visibility & creation: Admin, Account Manager, and Department Head.
+    function hasFullClientAccess() {
+      return isAdmin() || isAccountManager() || isDepartmentHead();
+    }
+
+    // Per-client scoping for employees using denormalized `assignedUserIds` (departmentAssignments + createdBy).
+    function isAssignedTo(data) {
+      return isEmployee() && request.auth.uid in data.get('assignedUserIds', []);
+    }
+
+    function canAccessClientSubcollection(clientId) {
+      return hasFullClientAccess() ||
+        isAssignedTo(get(/databases/$(database)/documents/clients/$(clientId)).data);
+    }
+
+    // Fields an employee may NEVER modify on a client document (assignments, ownership,
+    // contact/identity, contract/billing/duration, lifecycle, direct hold, portals, soft-delete, credentials).
+    function employeeForbiddenClientKeys() {
+      return [
+        'departmentAssignments', 'assignedUserIds', 'createdBy',
+        'assignedTo', 'assignedToName', 'ownerName', 'accountManager', 'assignedDepartment',
+        'clientNumber', 'clientName', 'code', 'companyName', 'groupName', 'influencer', 'createdAt',
+        'contract', 'contractDate', 'startDate', 'durationMonths', 'endDate',
+        'contractStartDate', 'contractEndDate', 'contractDurationDays',
+        'hasRecordedDurationMonths', 'economyFullPackageMonths', 'economyMediaMonths', 'renewalCount',
+        'isVip', 'isLost', 'isArchived',
+        'isOnHold', 'holdStartDate', 'holdReason', 'holdExpectedResumeDate', 'holdBy', 'holdByUid',
+        'accumulatedHoldDays', 'accumulatedHoldBusinessDays',
+        'portalToken', 'portalTokens',
+        'credentials', 'gmailEmail',
+        'isDeleted', 'deletedAt', 'deletedBy', 'deleteReason'
+      ];
+    }
+
+    // -------------------------------------------------------------------------
+    // AUDIT LOGS COLLECTION (Append-only, Admin-only read, immutable)
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isActiveStaff() &&
+        request.resource.data.get('actorUid', '') == request.auth.uid &&
+        (request.resource.data.get('action', '') in [
+          'credential_view',
+          'credential_copy',
+          'credential_edit',
+          'credential_reveal',
+          'credential_delete',
+          'client_delete',
+          'client_restore',
+          'escalation_acknowledge',
+          'hold_start',
+          'hold_resume',
+          'hold_request',
+          'hold_approve',
+          'hold_reject',
+          'export',
+          'client_update_draft',
+          'client_transfer',
+          'client_contract_update',
+          'client_department_assignment',
+          'backfill_assigned_users'
+        ]);
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // USERS COLLECTION
+    // - Individual users can read their own profile (for AuthContext status check)
+    // - Active staff can read/list users
+    // - New users can create ONLY their own record and ONLY as 'pending'
+    // - Only Admins can modify roles, statuses, suspension flags, or departments
+    // -------------------------------------------------------------------------
     match /users/{userId} {
       allow get: if isSignedIn() && (request.auth.uid == userId || isActiveStaff());
       allow list: if isActiveStaff();
 
-      allow create: if isSignedIn() && request.auth.uid == userId && (
-        isSuperAdmin() ||
-        (
-          request.resource.data.role == 'pending' &&
-          request.resource.data.get('isActive', false) != true
-        )
-      );
+      allow create: if isSignedIn() &&
+        request.auth.uid == userId &&
+        request.resource.data.get('role', '') == 'pending' &&
+        request.resource.data.get('isActive', false) != true;
 
       allow update: if isSignedIn() && (
         isAdmin() ||
         (
           request.auth.uid == userId &&
           isActiveStaff() &&
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'status', 'isSuspended', 'disabled', 'isActive'])
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'role', 'status', 'isSuspended', 'disabled', 'isActive', 'departments'
+          ])
         )
       );
 
       allow delete: if isAdmin();
     }
 
-    // CLIENTS COLLECTION & SUBCOLLECTIONS: active staff only.
-    // The public Client Portal used to open the client document itself, so anyone with a portal
-    // link (or a guessed client id) could read every field: internal notes, brief, phone number,
-    // WhatsApp / Drive links. The portal now reads portals/{token} (below) instead.
+    // -------------------------------------------------------------------------
+    // CLIENTS COLLECTION & SUBCOLLECTIONS
+    // - Active staff can read clients.
+    // - `client_portal` users CANNOT read `clients/{clientId}` directly because
+    //   `clients/{clientId}` carries the `credentials` map (including Salla `apiToken`
+    //   and encrypted passwords) and Firestore rules cannot filter fields on `get`.
+    //   Instead, portal visitors read ONLY credential-free `portals/{token}` snapshots
+    //   (and signed-in `client_portal` users may read ONLY their own `tasks` subcollection).
+    // - Creating or updating `clients/{clientId}` from the browser is DENIED if
+    //   `credentials` (including `sallaAccounts[].apiToken`) is touched; all credential
+    //   writes go strictly through Express (`POST /api/credentials/encrypt`) via Admin SDK.
+    // - Soft-delete fields (`isDeleted`, `deletedAt`, `deletedBy`, `deleteReason`)
+    //   may only be modified by an Admin.
+    // - Hard deletion of client documents is DENIED for everyone (soft-delete only).
+    // -------------------------------------------------------------------------
     match /clients/{clientId} {
-      allow get, list: if isActiveStaff();
-      allow write: if isActiveStaff();
+      allow get, list: if hasFullClientAccess() || isAssignedTo(resource.data);
+
+      allow create: if hasFullClientAccess() &&
+        !request.resource.data.keys().hasAny(['credentials']) &&
+        request.resource.data.get('isDeleted', false) != true;
+
+      allow update: if
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['credentials']) &&
+        (
+          isAdmin() ||
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'isDeleted', 'deletedAt', 'deletedBy', 'deleteReason'
+          ])
+        ) &&
+        (
+          isAdminOrAccountManager() ||
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'departmentAssignments', 'assignedUserIds'
+          ])
+        ) &&
+        (
+          hasFullClientAccess() ||
+          (
+            isAssignedTo(resource.data) &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(employeeForbiddenClientKeys())
+          )
+        );
+
+      allow delete: if false;
 
       match /tasks/{taskId} {
-        allow read, write: if isActiveStaff();
+        allow read: if canAccessClientSubcollection(clientId) || isOwnPortalClient(clientId);
+        allow write: if canAccessClientSubcollection(clientId);
       }
 
-      // Internal data, not shown in the public portal.
       match /dailyActivations/{activationId} {
-        allow read, write: if isActiveStaff();
+        allow read, write: if canAccessClientSubcollection(clientId);
       }
 
       match /activities/{activityId} {
-        allow read, write: if isActiveStaff();
+        allow read, write: if canAccessClientSubcollection(clientId);
       }
     }
 
-    // PUBLIC CLIENT PORTAL:
-    // One document per shared link, named by a random 32-character token. It holds only what the
-    // portal page shows (client name, company, package, start date and the task list), is written
-    // by staff whenever the client changes, and can be opened by anyone who has the link.
-    // Nobody can list the collection, so a link cannot be found without having it.
+    // -------------------------------------------------------------------------
+    // PUBLIC CLIENT PORTAL (Token-scoped, non-listable, strictly credential-free)
+    // - Create, update, and delete are strictly Admin or Account Manager only.
+    // -------------------------------------------------------------------------
     match /portals/{token} {
       allow get: if true;
       allow list: if false;
-      allow create, update: if isActiveStaff() && token.size() >= 32;
-      allow delete: if isActiveStaff();
+      allow create, update: if isAdminOrAccountManager() &&
+        token.size() >= 32 &&
+        !request.resource.data.keys().hasAny(['credentials', 'gmailPassword', 'gmailEmail', 'clientNumber']);
+      allow delete: if isAdminOrAccountManager();
     }
 
-    // NOTIFICATIONS:
-    // Staff can send notifications to anyone; each user reads and updates only their own.
+    // -------------------------------------------------------------------------
+    // NOTIFICATIONS (Active staff only; `client_portal` denied)
+    // -------------------------------------------------------------------------
     match /notifications/{notificationId} {
-      allow read: if isActiveStaff() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow read: if isActiveStaff() && (resource.data.get('userId', '') == request.auth.uid || isAdmin());
       allow create: if isActiveStaff();
-      allow update: if isActiveStaff() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update: if isActiveStaff() && (resource.data.get('userId', '') == request.auth.uid || isAdmin());
       allow delete: if isAdmin();
     }
 
-    // PRESENCE:
-    // Active staff can read presence status; signed in users can update their own presence
+    // -------------------------------------------------------------------------
+    // PRESENCE (Active staff only; `client_portal` cannot read staff presence)
+    // -------------------------------------------------------------------------
     match /presence/{userId} {
-      allow read: if isSignedIn() && !isSuspendedUser();
-      allow write: if isSignedIn() && request.auth.uid == userId;
+      allow read: if isActiveStaff();
+      allow write: if isActiveStaff() && request.auth.uid == userId;
     }
   }
 }

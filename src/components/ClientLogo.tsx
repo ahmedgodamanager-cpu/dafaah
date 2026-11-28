@@ -3,6 +3,7 @@ import { ImagePlus, X } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { Client } from '../types';
 import { makeLogoDataUrl } from '../utils/logoImage';
+import { ConfirmationModal } from './ConfirmationModal';
 
 interface ClientLogoProps {
   client: Client;
@@ -22,6 +23,7 @@ const MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const ClientLogo: React.FC<ClientLogoProps> = ({ client, onUpdateClient, isReadingMode = false }) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
   const logo = client.logoUrl;
   const canEdit = !isReadingMode;
 
@@ -60,7 +62,7 @@ export const ClientLogo: React.FC<ClientLogoProps> = ({ client, onUpdateClient, 
   };
 
   const removeLogo = async () => {
-    if (saving || !window.confirm('حذف لوجو العميل؟')) return;
+    if (saving) return;
     setSaving(true);
     try {
       const ok = await onUpdateClient({ id: client.id, logoUrl: undefined });
@@ -133,7 +135,7 @@ export const ClientLogo: React.FC<ClientLogoProps> = ({ client, onUpdateClient, 
       {canEdit && (
         <button
           type="button"
-          onClick={removeLogo}
+          onClick={() => setConfirmRemoveOpen(true)}
           disabled={saving}
           className="absolute -top-2 -left-2 grid h-6 w-6 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-slate-500 shadow-xs transition hover:text-rose-600 focus-visible:opacity-100 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 cursor-pointer print:hidden"
           title="حذف اللوجو"
@@ -142,6 +144,16 @@ export const ClientLogo: React.FC<ClientLogoProps> = ({ client, onUpdateClient, 
           <X className="h-3.5 w-3.5" />
         </button>
       )}
+      <ConfirmationModal
+        isOpen={confirmRemoveOpen}
+        onClose={() => setConfirmRemoveOpen(false)}
+        onConfirm={removeLogo}
+        title="حذف لوجو العميل"
+        message={`هل أنت متأكد من حذف لوجو العميل "${client.clientName}"؟`}
+        confirmText="حذف اللوجو"
+        cancelText="إلغاء"
+        variant="danger"
+      />
     </div>
   );
 };

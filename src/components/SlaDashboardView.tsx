@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Client, TaskCategory, TaskItem } from '../types';
 import { CATEGORIES_INFO } from '../data/initialClients';
 import { getDaysDifference, formatDateArabic } from '../utils/dateUtils';
+import { isTaskOnHold } from '../utils/holdUtils';
 import { DepartmentTasksModal } from './DepartmentTasksModal';
 import { ExecutiveReportModal } from './ExecutiveReportModal';
 import {
@@ -29,8 +30,11 @@ import {
   RefreshCw,
   ChevronRight,
   UserCheck,
-  FileText
+  FileText,
+  X
 } from 'lucide-react';
+import { matchesArabicQuery } from '../utils/searchUtils';
+import { EmptyStateCard } from './LoadingSkeletons';
 
 interface SlaDashboardViewProps {
   clients: Client[];
@@ -52,17 +56,19 @@ export function SlaDashboardView({ clients, onSelectClient }: SlaDashboardViewPr
     categoryId: ''
   });
 
+  const visibleClients = useMemo(() => clients.filter(c => !c.isDeleted), [clients]);
+
   // Available Companies
   const companyOptions = useMemo(() => {
-    const list = Array.from(new Set(clients.map(c => c.companyName || 'بدون شركة'))).filter(Boolean);
+    const list = Array.from(new Set(visibleClients.map(c => c.companyName || 'بدون شركة'))).filter(Boolean);
     return list;
-  }, [clients]);
+  }, [visibleClients]);
 
   // Compute all tasks across selected clients & company filter
   const allClientTasks = useMemo(() => {
-    let filteredClients = clients;
+    let filteredClients = visibleClients;
     if (selectedCompany !== 'all') {
-      filteredClients = clients.filter(c => (c.companyName || 'بدون شركة') === selectedCompany);
+      filteredClients = visibleClients.filter(c => (c.companyName || 'بدون شركة') === selectedCompany);
     }
 
     const items: Array<{
@@ -77,7 +83,7 @@ export function SlaDashboardView({ clients, onSelectClient }: SlaDashboardViewPr
     filteredClients.forEach(client => {
       (client.tasks || []).forEach(task => {
         const daysDiff = getDaysDifference(task.dueDate);
-        const isOverdue = !task.completed && daysDiff < 0;
+        const isOverdue = !task.completed && !isTaskOnHold(task, client) && daysDiff < 0;
         
         let isOnTimeCompleted = false;
         let isLateCompleted = false;
@@ -108,7 +114,7 @@ export function SlaDashboardView({ clients, onSelectClient }: SlaDashboardViewPr
     });
 
     return items;
-  }, [clients, selectedCompany]);
+  }, [visibleClients, selectedCompany]);
 
   // Department SLA breakdown calculation
   const departmentStats = useMemo(() => {
@@ -361,14 +367,16 @@ export function SlaDashboardView({ clients, onSelectClient }: SlaDashboardViewPr
         return false;
       }
 
-      // Filter by search query
+      // Filter by search query (Arabic-aware)
       if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matches =
-          (item.task.title || '').toLowerCase().includes(q) ||
-          (item.client.clientName || '').toLowerCase().includes(q) ||
-          (item.client.code || '').toLowerCase().includes(q) ||
-          (item.task.taskNumber || '').toLowerCase().includes(q);
+        const matches = matchesArabicQuery(searchQuery, [
+          item.task.title,
+          item.client.clientName,
+          item.client.code,
+          item.task.taskNumber,
+          item.client.companyName,
+          item.task.assignedTo,
+        ]);
         if (!matches) return false;
       }
 
@@ -401,12 +409,29 @@ export function SlaDashboardView({ clients, onSelectClient }: SlaDashboardViewPr
     });
   }, [allClientTasks, selectedClientId, selectedCategory, slaFilter, searchQuery]);
 
+  const activeFilterCount =
+    (selectedCompany !== 'all' ? 1 : 0) +
+    (selectedClientId !== 'all' ? 1 : 0) +
+    (selectedCategory !== 'all' ? 1 : 0) +
+    (slaFilter !== 'all' ? 1 : 0) +
+    (searchQuery.trim() ? 1 : 0);
+
+  const handleClearFilters = () => {
+    setSelectedCompany('all');
+    setSelectedClientId('all');
+    setSelectedCategory('all');
+    setSlaFilter('all');
+    setSearchQuery('');
+    setCurrentPage(1);
+  };
+
   const PAGE_SIZE = 8;
   const totalPages = Math.max(1, Math.ceil(filteredTasksList.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedTasks = useMemo(() => {
-    const start = (currentPage - 1) * PAGE_SIZE;
+    const start = (safePage - 1) * PAGE_SIZE;
     return filteredTasksList.slice(start, start + PAGE_SIZE);
-  }, [filteredTasksList, currentPage, PAGE_SIZE]);
+  }, [filteredTasksList, safePage, PAGE_SIZE]);
 
   const getCategoryBadge = (cat: TaskCategory) => {
     switch (cat) {
@@ -882,18 +907,42 @@ export function SlaDashboardView({ clients, onSelectClient }: SlaDashboardViewPr
               <option value="delayed">جميع التأخيرات</option>
               <option value="on_time">المنتظمة في الموعد ✅</option>
             </select>
+
+            {activeFilterCount > 0 && (
+              <>
+                <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[11px] font-bold tabular-nums">
+                  الفلاتر النشطة: {activeFilterCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleClearFilters}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-rose-300 hover:text-white bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/30 rounded-xl transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>مسح الفلاتر</span>
+                </button>
+              </>
+            )}
           </div>
 
-          <div className="text-xs text-[#A1A1AA]">
+          <div className="text-xs text-[#A1A1AA] tabular-nums">
             إجمالي النتائج: <strong className="text-[#FAFAFA] font-mono">{filteredTasksList.length}</strong> مهمة
           </div>
         </div>
 
         {/* Task Log Table with Scroll Limit */}
         {filteredTasksList.length === 0 ? (
-          <div className="text-center py-10 text-xs text-[#A1A1AA] bg-[#09090B] rounded-xl border border-[#27272A]">
-            لا توجد مهام تطابق هذا الاختيار أو الفلاتر المحددة.
-          </div>
+          <EmptyStateCard
+            icon={<Layers className="w-6 h-6" />}
+            title={activeFilterCount > 0 ? 'لا توجد نتائج مطابقة' : 'لا توجد مهام مسجلة حالياً'}
+            description={
+              activeFilterCount > 0
+                ? 'لم يتم العثور على مهام تطابق الفلاتر أو البحث المحدد.'
+                : 'لا توجد مهام متاحة للعرض في مؤشرات الـ SLA.'
+            }
+            actionLabel={activeFilterCount > 0 ? 'مسح الفلاتر' : undefined}
+            onAction={activeFilterCount > 0 ? handleClearFilters : undefined}
+          />
         ) : (
           <div className="space-y-3">
             <div className="overflow-x-auto max-h-[460px] overflow-y-auto border border-[#27272A] rounded-xl">

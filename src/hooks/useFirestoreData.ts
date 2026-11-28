@@ -22,7 +22,10 @@ import { useAuth } from '../context/AuthContext';
 import { handleFirestoreError, OperationType, notifyWriteError, isPermissionError } from '../utils/firebaseUtils';
 import { INITIAL_CLIENTS, syncClientTasksWithNewMatrix, createDefaultCoreTasks } from '../data/initialClients';
 import { evaluateClientCaseStatus, addBusinessDays, getTodayStr, toLocalDateStr, isPlausibleDateStr, getContractEndDate, getLegacyContractEndDate } from '../utils/dateUtils';
-import { isUserSuspended, isManagerUser } from '../utils/userStatusUtils';
+import { isUserSuspended, isManagerUser, isAdminUser } from '../utils/userStatusUtils';
+import { canViewClientInDepartmentScope, isDepartmentScopedUser } from '../utils/departmentScope';
+import { computeAssignedUserIds } from '../utils/assignedUsers';
+import { writeAuditLog } from '../utils/auditLog';
 import {
   normalizeClientDoc,
   normalizeTask,
@@ -38,6 +41,7 @@ import { addCalendarDays, getHoldPause, shiftOpenTasks } from '../utils/holdUtil
 import { buildPortalSnapshot, getPortalUrl, newPortalToken } from '../utils/portalUtils';
 import { signOutState } from '../utils/sessionState';
 import { logError } from '../utils/errorLog';
+import { getArabicErrorMessage, showArabicErrorToast } from '../utils/errorMessages';
 
 /*
  * Data layer of the CRM.
@@ -175,10 +179,19 @@ const SLA_RULES: Array<{ match: string[]; target: string; days: number }> = [
 const isBriefTask = (title: string) => title.includes('بريف') || title.toLowerCase().includes('brief');
 
 export const useFirestoreData = () => {
-  const { user, profile } = useAuth();
+  const { user, profile, claimRole, effectiveRole } = useAuth();
   const uid = user?.uid ?? null;
-  const suspended = isUserSuspended(profile, user);
-  const canSeeAll = isManagerUser(user, profile);
+  const suspended = isUserSuspended(profile, user, claimRole);
+  const canSeeAll = isManagerUser(user, profile, claimRole);
+  const isAdmin = isAdminUser(user, profile, claimRole);
+  const isEmployee = effectiveRole === 'employee';
+  const canManagePortals = effectiveRole === 'admin' || effectiveRole === 'account_manager';
+  const isDeptScoped = isDepartmentScopedUser(profile);
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+  const deptScopeKey = isDeptScoped
+    ? `${effectiveRole}:${profile?.departmentAssignment?.status || ''}:${profile?.departmentAssignment?.department || ''}:${(profile?.departmentAssignment?.clientIds || []).join(',')}`
+    : 'full';
 
   const actorNameRef = useRef('مستخدم');
   actorNameRef.current =
@@ -311,6 +324,7 @@ export const useFirestoreData = () => {
    * if it fails the portal is only a little behind; the team's own save is never blocked by it.
    */
   const refreshPortal = useCallback(async (clientId: string) => {
+    if (!canManagePortals) return;
     if (portalTokensOf(storeRef.current.map[clientId]).length === 0) return;
     try {
       await ensureTasksLoaded(clientId);
@@ -322,9 +336,10 @@ export const useFirestoreData = () => {
     } catch (err) {
       console.warn(`Client portal copy not updated (clients/${clientId})`, err);
     }
-  }, [ensureTasksLoaded]);
+  }, [canManagePortals, ensureTasksLoaded]);
 
   const schedulePortalRefresh = useCallback((clientId: string) => {
+    if (!canManagePortals) return;
     if (portalTokensOf(storeRef.current.map[clientId]).length === 0) return;
     const timers = portalTimersRef.current;
     if (timers[clientId]) clearTimeout(timers[clientId]);
@@ -332,7 +347,7 @@ export const useFirestoreData = () => {
       delete timers[clientId];
       void refreshPortal(clientId);
     }, PORTAL_REFRESH_DELAY_MS);
-  }, [refreshPortal]);
+  }, [canManagePortals, refreshPortal]);
 
   /** Writes the waiting portal refreshes now (before signing out / leaving the page). */
   const flushPortalRefreshes = useCallback(async () => {
@@ -544,9 +559,13 @@ export const useFirestoreData = () => {
       subUnsubs[clientId] = [tasksUnsub, activationsUnsub];
     };
 
-    const clientsQuery = canSeeAll
-      ? query(collection(db, 'clients'))
-      : query(collection(db, 'clients'), where('createdBy', '==', uid));
+    // Employees are scoped at the Firestore query & rules level via `assignedUserIds`
+    // (all departmentAssignments UIDs + createdBy), while admin, account_manager, and
+    // department_head keep full client collection visibility. Tasks and dailyActivations
+    // sub-listeners are attached strictly for the clients returned by this query.
+    const clientsQuery = isEmployee
+      ? query(collection(db, 'clients'), where('assignedUserIds', 'array-contains', uid))
+      : query(collection(db, 'clients'));
 
     const unsubClients = onSnapshot(
       clientsQuery,
@@ -577,20 +596,32 @@ export const useFirestoreData = () => {
           ? snapshot.docs
           : changes.filter(c => c.type !== 'removed').map(c => c.doc);
 
+        const activeProfile = profileRef.current;
+        const enforceDeptScope = isDepartmentScopedUser(activeProfile);
+
         const changed: Array<{ id: string; client: Client | null }> = [];
         docsToProcess.forEach(d => {
           if (!presentIds.has(d.id)) return;
           const raw = d.data();
+          const client = normalizeClientDoc(raw, d.id);
+          if (!client) {
+            presentIds.delete(d.id); // document without client data: ignore it
+            changed.push({ id: d.id, client: null });
+            return;
+          }
+          if (enforceDeptScope && !canViewClientInDepartmentScope(activeProfile, client)) {
+            presentIds.delete(d.id); // out-of-scope client: never store or attach sub-listeners
+            changed.push({ id: d.id, client: null });
+            return;
+          }
           src.embedded[d.id] = Array.isArray(raw.tasks) ? raw.tasks : [];
           src.materialized[d.id] = raw.tasksMaterialized === true;
           src.storedStatus[d.id] = raw.caseStatus;
-          const client = normalizeClientDoc(raw, d.id);
-          if (!client) presentIds.delete(d.id); // document without client data: ignore it
-          else src.docs[d.id] = client;
+          src.docs[d.id] = client;
           changed.push({ id: d.id, client });
         });
 
-        if (!hasMigratedRamahRef.current && (user?.email === 'ahmedgoda.manager@gmail.com' || canSeeAll)) {
+        if (!hasMigratedRamahRef.current && canSeeAll) {
           hasMigratedRamahRef.current = true;
           docsToProcess.forEach(d => {
             const raw = d.data();
@@ -605,7 +636,7 @@ export const useFirestoreData = () => {
         // Only an end date that matches the old calculation exactly is changed, so dates set by
         // hand stay as they are. Each match is re-read from the server first, so a stale copy
         // kept in this browser can't drive the write.
-        if (!hasFixedContractEndsRef.current && (user?.email === 'ahmedgoda.manager@gmail.com' || canSeeAll)) {
+        if (!hasFixedContractEndsRef.current && canSeeAll) {
           hasFixedContractEndsRef.current = true;
           const hasLegacyEnd = (client: Client | null | undefined): client is Client =>
             !!client?.endDate && client.endDate === getLegacyContractEndDate(client);
@@ -625,13 +656,13 @@ export const useFirestoreData = () => {
           const cCode = typeof raw.code === 'string' ? raw.code.trim().toUpperCase() : '';
           const cName = typeof raw.clientName === 'string' ? raw.clientName.trim().toLowerCase() : '';
           const isR1 = cCode === 'R1' || cName === 'soomi land english' || d.id === 'cli-soomi-land-r1';
-          if (isR1 && raw.endDate === '2026-12-20' && (user?.email === 'ahmedgoda.manager@gmail.com' || canSeeAll)) {
+          if (isR1 && raw.endDate === '2026-12-20' && canSeeAll) {
             updateDoc(doc(db, 'clients', d.id), { endDate: '2026-12-10' }).catch(() => {});
           }
           return isR1;
         });
 
-        if (!hasR1Client && !hasSeededR1Ref.current && (user?.email === 'ahmedgoda.manager@gmail.com' || canSeeAll)) {
+        if (!hasR1Client && !hasSeededR1Ref.current && canSeeAll) {
           hasSeededR1Ref.current = true;
           const r1ClientId = 'cli-soomi-land-r1';
           const tasks = createDefaultCoreTasks(r1ClientId, '2026-11-10', '2026-12-10', 'فل باكدج', 1).map(t => ({
@@ -661,6 +692,7 @@ export const useFirestoreData = () => {
             createdAt: '2026-11-09',
             contractDate: '2026-11-09',
             createdBy: uid || 'system',
+            assignedUserIds: computeAssignedUserIds({ createdBy: uid || 'system' }),
             lastUpdated: nowIso(),
             tasksMaterialized: true,
           };
@@ -729,11 +761,11 @@ export const useFirestoreData = () => {
       err => {
         if (!active) return;
         handleFirestoreError(err, OperationType.LIST, 'clients');
-        setError(err.message);
+        const arabicMsg = getArabicErrorMessage(err, { context: 'load' });
+        setError(arabicMsg);
         if (isPermissionError(err)) {
-          // Refused by the security rules, not a connection problem: say so. The page used to stay
-          // empty without any explanation, and showed "offline" although the connection was fine.
-          toast.error('قاعدة البيانات رفضت عرض العملاء لهذا الحساب (صلاحيات). اطلب من مدير النظام مراجعة صلاحية حسابك.', {
+          // Refused by the security rules, not a connection problem: say so.
+          toast.error(arabicMsg, {
             id: 'clients-permission-denied',
             duration: 15000,
           });
@@ -782,11 +814,23 @@ export const useFirestoreData = () => {
       unsubscribeNotifications();
       Object.keys(subUnsubs).forEach(id => (subUnsubs[id] || []).forEach(u => u()));
     };
-  }, [uid, suspended, canSeeAll, applyUpdate, resetStore, flushNow, recomputeClient]);
+  }, [uid, suspended, canSeeAll, isEmployee, deptScopeKey, applyUpdate, resetStore, flushNow, recomputeClient]);
 
-  const clients: Client[] = useMemo(
+  const allClients: Client[] = useMemo(
     () => (store.owner && store.owner === uid ? Object.values(store.map) : []),
     [store, uid]
+  );
+
+  // Soft-deleted clients are excluded from every normal query, view, search, and report by default.
+  const clients: Client[] = useMemo(
+    () => allClients.filter(c => c.isDeleted !== true),
+    [allClients]
+  );
+
+  // Admin-only list of soft-deleted clients (shown for restore in ArchiveTab).
+  const deletedClients: Client[] = useMemo(
+    () => (isAdmin ? allClients.filter(c => c.isDeleted === true) : []),
+    [allClients, isAdmin]
   );
 
   // ───────────────────────────── write helpers ─────────────────────────────
@@ -1026,10 +1070,24 @@ export const useFirestoreData = () => {
       dailyActivations: _acts,
       activities: _logs,
       tasksMaterialized: _marker,
+      credentials: _credentials,
       id: _id,
       ...rest
     } = updatedClient as Client & Record<string, any>;
+    // Credentials are saved exclusively via POST /api/credentials/encrypt on the server (never from the browser).
+    if (Object.keys(rest).length === 0) {
+      return true;
+    }
     const fields: Record<string, any> = { ...rest, lastUpdated: nowIso() };
+    if ('departmentAssignments' in rest || 'createdBy' in rest) {
+      fields.assignedUserIds = computeAssignedUserIds({
+        createdBy: 'createdBy' in rest ? rest.createdBy : latest?.createdBy,
+        departmentAssignments:
+          'departmentAssignments' in rest
+            ? rest.departmentAssignments
+            : latest?.departmentAssignments,
+      });
+    }
 
     // Auto-archive only when the client has JUST become completed or lost. The old code forced
     // isArchived back to true on every save, so restoring a client from the archive was impossible.
@@ -1139,8 +1197,12 @@ export const useFirestoreData = () => {
 
   const addClient = useCallback(async (newClient: Client): Promise<boolean> => {
     if (!uid || !newClient?.id) return false;
+    if (!canSeeAll) {
+      toast.error('إضافة عميل جديد متاحة لمدير النظام ومدير الحسابات ورئيس القسم فقط.', { id: 'client-create-forbidden' });
+      return false;
+    }
     const clientId = newClient.id;
-    const { tasks = [], dailyActivations: _acts, activities: _logs, tasksMaterialized: _marker, ...rest } =
+    const { tasks = [], dailyActivations: _acts, activities: _logs, tasksMaterialized: _marker, credentials: _credentials, ...rest } =
       newClient as Client & Record<string, any>;
 
     const seen = new Set<string>();
@@ -1149,7 +1211,17 @@ export const useFirestoreData = () => {
       .filter(t => !isGarbageTask(t))
       .filter(t => (seen.has(t.id) ? false : (seen.add(t.id), true)));
 
-    const core: Record<string, any> = { ...rest, id: clientId, lastUpdated: nowIso() };
+    const assignedUserIds = computeAssignedUserIds({
+      createdBy: rest.createdBy,
+      departmentAssignments: rest.departmentAssignments,
+    });
+    const core: Record<string, any> = {
+      ...rest,
+      id: clientId,
+      assignedUserIds,
+      isDeleted: false,
+      lastUpdated: nowIso(),
+    };
     if (taskList.length > 0) core.tasksMaterialized = true;
     Object.keys(core).forEach(k => core[k] === undefined && delete core[k]);
 
@@ -1183,7 +1255,7 @@ export const useFirestoreData = () => {
       });
       return false;
     }
-  }, [uid, applyUpdate, commitOps, activityOp, onWriteFailure]);
+  }, [uid, canSeeAll, applyUpdate, commitOps, activityOp, onWriteFailure]);
 
   const addTask = useCallback(async (clientId: string, newTask: TaskItem): Promise<boolean> => {
     if (!uid) return false;
@@ -1482,52 +1554,159 @@ export const useFirestoreData = () => {
     }
   }, [uid, applyUpdate, commitOps, activityOp, onWriteFailure]);
 
-  const deleteClient = useCallback(async (clientId: string): Promise<boolean> => {
+  /**
+   * Soft-deletes a client (Admin-only). Sets isDeleted=true, deletedAt, deletedBy, and optional
+   * deleteReason without destroying underlying tasks, credentials, or history. Hard delete is
+   * blocked in Firestore security rules.
+   */
+  const deleteClient = useCallback(async (clientId: string, reason?: string): Promise<boolean> => {
     if (!uid) return false;
+    if (!isAdmin) {
+      toast.error('حذف العميل متاح لمدير النظام (Admin) فقط.', { id: 'admin-only-delete' });
+      return false;
+    }
     if (!clientsSyncedRef.current) {
-      // The portal links to remove come from the client document: it must be the server's.
       notifyWriteError(new Error('clients-not-loaded'));
       return false;
     }
     const before = storeRef.current.map[clientId];
-    pendingDeletesRef.current.add(clientId);
+    const deletedAt = nowIso();
+    const deleteReason = typeof reason === 'string' ? reason.trim() : '';
+
     applyUpdate(map => {
-      if (!map[clientId]) return map;
-      const next = { ...map };
-      delete next[clientId];
-      return next;
+      const current = map[clientId];
+      if (!current) return map;
+      return {
+        ...map,
+        [clientId]: {
+          ...current,
+          isDeleted: true,
+          deletedAt,
+          deletedBy: uid,
+          deleteReason,
+          lastUpdated: deletedAt,
+        },
+      };
     });
 
     try {
-      const [tasksSnap, activationsSnap, activitiesSnap] = await Promise.all([
-        getDocs(collection(db, 'clients', clientId, 'tasks')),
-        getDocs(collection(db, 'clients', clientId, 'dailyActivations')),
-        getDocs(collection(db, 'clients', clientId, 'activities')),
+      await commitOps([
+        {
+          kind: 'update',
+          ref: clientRef(clientId),
+          data: {
+            isDeleted: true,
+            deletedAt,
+            deletedBy: uid,
+            deleteReason,
+            lastUpdated: deletedAt,
+          },
+        },
+        activityOp(clientId, {
+          action: 'حذف ناعم للعميل',
+          details: deleteReason ? `تم نقل العميل إلى سلة المحذوفات. السبب: ${deleteReason}` : 'تم نقل العميل إلى سلة المحذوفات (حذف ناعم)',
+        }),
       ]);
-      const ops: WriteOp[] = [
-        ...tasksSnap.docs.map(d => ({ kind: 'delete' as const, ref: d.ref })),
-        ...activationsSnap.docs.map(d => ({ kind: 'delete' as const, ref: d.ref })),
-        ...activitiesSnap.docs.map(d => ({ kind: 'delete' as const, ref: d.ref })),
-        // The client document goes last so a half-finished delete never leaves an invisible client.
-        { kind: 'delete', ref: clientRef(clientId) },
-      ];
-      await commitOps(ops);
-      // The portal page of a deleted client must stop working too (separately: a failure here must
-      // not undo the delete).
+
+      // Remove public portal copies so deleted clients are no longer publicly reachable.
       portalTokensOf(before).forEach(token => {
-        deleteDoc(portalRef(token)).catch(err => console.warn(`Portal copy of a deleted client not removed (portals/${token})`, err));
+        deleteDoc(portalRef(token)).catch(err => console.warn(`Portal copy of a soft-deleted client not removed (portals/${token})`, err));
       });
+
+      await writeAuditLog({
+        actorUid: uid,
+        actorEmail: user?.email || '',
+        actorRole: effectiveRole,
+        action: 'client_delete',
+        clientId,
+        clientName: before?.clientName || clientId,
+        field: deleteReason ? `soft_delete (${deleteReason})` : 'soft_delete',
+        department: 'إدارة النظام',
+      });
+
+      toast.success('تم نقل العميل إلى سلة المحذوفات (يمكن لمدير النظام استعادته من الأرشيف)');
       return true;
     } catch (err) {
       onWriteFailure(err, `clients/${clientId}`);
       if (before) {
-        applyUpdate(map => (map[clientId] ? map : { ...map, [clientId]: before }));
+        applyUpdate(map => ({ ...map, [clientId]: before }));
       }
       return false;
-    } finally {
-      pendingDeletesRef.current.delete(clientId);
     }
-  }, [uid, applyUpdate, commitOps, onWriteFailure]);
+  }, [uid, isAdmin, user?.email, effectiveRole, applyUpdate, commitOps, activityOp, onWriteFailure]);
+
+  /**
+   * Restores a soft-deleted client (Admin-only) and logs a `client_restore` audit entry.
+   */
+  const restoreClient = useCallback(async (clientId: string): Promise<boolean> => {
+    if (!uid) return false;
+    if (!isAdmin) {
+      toast.error('استعادة العميل المحذوف متاحة لمدير النظام (Admin) فقط.', { id: 'admin-only-restore' });
+      return false;
+    }
+    if (!clientsSyncedRef.current) {
+      notifyWriteError(new Error('clients-not-loaded'));
+      return false;
+    }
+    const before = storeRef.current.map[clientId];
+    const restoredAt = nowIso();
+
+    applyUpdate(map => {
+      const current = map[clientId];
+      if (!current) return map;
+      return {
+        ...map,
+        [clientId]: {
+          ...current,
+          isDeleted: false,
+          deletedAt: null,
+          deletedBy: null,
+          deleteReason: null,
+          lastUpdated: restoredAt,
+        },
+      };
+    });
+
+    try {
+      await commitOps([
+        {
+          kind: 'update',
+          ref: clientRef(clientId),
+          data: {
+            isDeleted: false,
+            deletedAt: null,
+            deletedBy: null,
+            deleteReason: null,
+            lastUpdated: restoredAt,
+          },
+        },
+        activityOp(clientId, {
+          action: 'استعادة العميل',
+          details: 'تمت استعادة العميل من سلة المحذوفات بواسطة مدير النظام',
+        }),
+      ]);
+
+      await writeAuditLog({
+        actorUid: uid,
+        actorEmail: user?.email || '',
+        actorRole: effectiveRole,
+        action: 'client_restore',
+        clientId,
+        clientName: before?.clientName || clientId,
+        field: 'soft_delete_restore',
+        department: 'إدارة النظام',
+      });
+
+      toast.success('تمت استعادة العميل بنجاح');
+      return true;
+    } catch (err) {
+      onWriteFailure(err, `clients/${clientId}`);
+      if (before) {
+        applyUpdate(map => ({ ...map, [clientId]: before }));
+      }
+      return false;
+    }
+  }, [uid, isAdmin, user?.email, effectiveRole, applyUpdate, commitOps, activityOp, onWriteFailure]);
 
   /** Loads the demo clients (admins only — it writes into the shared production database). */
   const seedInitialData = useCallback(async () => {
@@ -1555,6 +1734,7 @@ export const useFirestoreData = () => {
     if (!uid) return;
     let failed = 0;
     for (const clientId of Object.keys(storeRef.current.map)) {
+      if (storeRef.current.map[clientId]?.isDeleted === true) continue;
       try {
         await enqueue(clientId, () => persistTaskList(clientId, [], { action: 'حذف جميع المهام', details: 'تم حذف جميع مهام العميل' }));
       } catch (err) {
@@ -1576,11 +1756,12 @@ export const useFirestoreData = () => {
     let count = 0;
     let failed = 0;
     for (const clientId of Object.keys(storeRef.current.map)) {
+      if (storeRef.current.map[clientId]?.isDeleted === true) continue;
       try {
         await enqueue(clientId, async () => {
           await ensureTasksLoaded(clientId);
           const current = storeRef.current.map[clientId];
-          if (!current) return;
+          if (!current || current.isDeleted === true) return;
           await persistTaskList(clientId, syncClientTasksWithNewMatrix(current), {
             action: 'تحديث مصفوفة المهام',
             details: 'تمت إعادة جدولة المهام وفق المصفوفة المحدثة مع الحفاظ على المهام المنجزة',
@@ -1625,6 +1806,12 @@ export const useFirestoreData = () => {
    * caller can copy it inside the click (browsers allow clipboard writes only there).
    */
   const getPortalLink = useCallback((clientId: string): string | null => {
+    if (!canManagePortals) {
+      toast.error('إنشاء ومشاركة رابط بوابة العميل متاح لمدير النظام ومدير الحسابات فقط.', {
+        id: 'portal-link-forbidden',
+      });
+      return null;
+    }
     const client = storeRef.current.map[clientId];
     if (!uid || !client) {
       // Not expected from a client's page: the reason is shown and kept in the error log
@@ -1680,23 +1867,49 @@ export const useFirestoreData = () => {
         : map));
     });
     return getPortalUrl(token);
-  }, [uid, applyUpdate, enqueue, ensureTasksLoaded, commitOps, schedulePortalRefresh]);
+  }, [uid, canManagePortals, applyUpdate, enqueue, ensureTasksLoaded, commitOps, schedulePortalRefresh]);
 
   const markNotificationAsRead = useCallback(async (notificationId: string) => {
+    if (!notificationId) return;
+    // Optimistically update local notification state so badge count updates immediately
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === notificationId ? { ...n, isRead: true } : n))
+    );
     try {
       await updateDoc(doc(db, 'notifications', notificationId), { isRead: true });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notifications/${notificationId}`);
+      // Revert optimistic state if the write failed (unless the document was already deleted)
+      if ((err as { code?: string })?.code !== 'not-found') {
+        setNotifications((prev) =>
+          prev.map((n) => (n.id === notificationId ? { ...n, isRead: false } : n))
+        );
+        handleFirestoreError(err, OperationType.UPDATE, `notifications/${notificationId}`);
+        showArabicErrorToast(err, {
+          context: 'save',
+          id: `notif-read-${notificationId}`,
+          onRetry: () => {
+            markNotificationAsRead(notificationId);
+          },
+        });
+      }
     }
   }, []);
 
   /**
    * Marks several notifications as read in one request (a write batch per 450) instead of one
-   * request each: one round trip and one screen update. Firestore still counts one write per
-   * notification. Returns false when they could not all be saved.
+   * request each: one round trip and one screen update. Optimistically updates local state so
+   * the bell badge clears immediately.
    */
   const markNotificationsAsRead = useCallback(async (notificationIds: string[]): Promise<boolean> => {
     const ids = [...new Set(notificationIds.filter(Boolean))];
+    if (ids.length === 0) return true;
+    const idSet = new Set(ids);
+
+    // Optimistic update for immediate badge clearance
+    setNotifications((prev) =>
+      prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true } : n))
+    );
+
     for (let i = 0; i < ids.length; i += BATCH_LIMIT) {
       const chunk = ids.slice(i, i + BATCH_LIMIT);
       const batch = writeBatch(db);
@@ -1709,7 +1922,19 @@ export const useFirestoreData = () => {
           const results = await Promise.allSettled(chunk.map(id => updateDoc(doc(db, 'notifications', id), { isRead: true })));
           if (results.every(r => r.status === 'fulfilled' || (r.reason as { code?: string })?.code === 'not-found')) continue;
         }
+        // Roll back failed chunk so UI stays truthful
+        const failedSet = new Set(chunk);
+        setNotifications((prev) =>
+          prev.map((n) => (failedSet.has(n.id) ? { ...n, isRead: false } : n))
+        );
         handleFirestoreError(err, OperationType.UPDATE, 'notifications');
+        showArabicErrorToast(err, {
+          context: 'save',
+          id: 'notif-mark-all-err',
+          onRetry: () => {
+            markNotificationsAsRead(ids);
+          },
+        });
         return false;
       }
     }
@@ -1718,6 +1943,8 @@ export const useFirestoreData = () => {
 
   return {
     clients,
+    deletedClients,
+    allClients,
     notifications,
     markNotificationAsRead,
     markNotificationsAsRead,
@@ -1735,6 +1962,7 @@ export const useFirestoreData = () => {
     saveActivation,
     deleteActivation,
     deleteClient,
+    restoreClient,
     seedInitialData,
     deleteAllClientsTasks,
     syncAllClientsTasksMatrix,

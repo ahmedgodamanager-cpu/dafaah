@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { Client, DailyActivation, SocialPlatform, ActivationStatus, DepartmentType } from '../types';
 import { formatDateArabic } from '../utils/dateUtils';
+import { ConfirmationModal } from './ConfirmationModal';
 
 interface GlobalActivationsViewProps {
   clients: Client[];
@@ -45,9 +46,15 @@ export const GlobalActivationsView: React.FC<GlobalActivationsViewProps> = ({
   const [selectedDepartment, setSelectedDepartment] = useState<DepartmentType | 'all'>('all');
   const [selectedDate, setSelectedDate] = useState<string>(todayStr);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [activationToDelete, setActivationToDelete] = useState<{
+    clientId: string;
+    activationId: string;
+    title: string;
+    clientName: string;
+  } | null>(null);
 
-  // Collect all activations across all clients with client metadata attached
-  const allActivationsWithClient = clients.flatMap(client => {
+  // Collect all activations across active (non-deleted) clients with client metadata attached
+  const allActivationsWithClient = clients.filter(c => !c.isDeleted).flatMap(client => {
     return (client.dailyActivations || []).map(act => ({
       ...act,
       clientCode: client.code,
@@ -357,9 +364,12 @@ export const GlobalActivationsView: React.FC<GlobalActivationsViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          if (window.confirm('هل أنت متأكد من حذف هذا التفعيل؟')) {
-                            onDeleteActivation(act.clientId, act.id);
-                          }
+                          setActivationToDelete({
+                            clientId: act.clientId,
+                            activationId: act.id,
+                            title: act.title,
+                            clientName: act.clientName,
+                          });
                         }}
                         className="p-2 text-[#71717A] hover:text-[#F43F5E] hover:bg-[#F43F5E]/10 rounded-xl transition-colors cursor-pointer"
                         title="حذف التفعيل"
@@ -373,7 +383,7 @@ export const GlobalActivationsView: React.FC<GlobalActivationsViewProps> = ({
                       onClick={() => onSelectClient(act.clientId)}
                       className="text-xs font-bold text-[#A1A1AA] hover:text-[#FAFAFA] bg-[#18181B] hover:bg-[#202024] border border-[#27272A] px-3.5 py-1.5 rounded-xl transition-colors cursor-pointer"
                     >
-                      عرض العميل
+                      عرض التفاصيل
                     </button>
                   </div>
 
@@ -385,6 +395,22 @@ export const GlobalActivationsView: React.FC<GlobalActivationsViewProps> = ({
         </div>
 
       </div>
+
+      <ConfirmationModal
+        isOpen={!!activationToDelete}
+        onClose={() => setActivationToDelete(null)}
+        onConfirm={() => {
+          if (activationToDelete && onDeleteActivation) {
+            onDeleteActivation(activationToDelete.clientId, activationToDelete.activationId);
+          }
+          setActivationToDelete(null);
+        }}
+        title="حذف التفعيل اليومي"
+        message={`هل أنت متأكد من حذف التفعيل "${activationToDelete?.title || ''}" الخاص بالعميل "${activationToDelete?.clientName || ''}" نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`}
+        confirmText="حذف التفعيل"
+        cancelText="إلغاء"
+        variant="danger"
+      />
 
     </div>
   );

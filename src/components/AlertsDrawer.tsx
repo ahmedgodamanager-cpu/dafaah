@@ -10,6 +10,10 @@ import {
   Check,
   CheckCheck,
   Search,
+  ArrowRightLeft,
+  ShieldAlert,
+  Info,
+  Clock,
 } from 'lucide-react';
 import { TaskAlert, AppNotification, TaskCategory } from '../types';
 import { formatDateArabic } from '../utils/dateUtils';
@@ -20,6 +24,7 @@ interface AlertsDrawerProps {
   alerts: TaskAlert[];
   notifications: AppNotification[];
   markNotificationAsRead: (id: string) => void | Promise<void>;
+  markNotificationsAsRead?: (ids: string[]) => Promise<boolean>;
   onSelectClient: (clientId: string) => void;
   /**
    * Managers see every client. These are the clients they own, for the "عملائي فقط" switch
@@ -27,6 +32,52 @@ interface AlertsDrawerProps {
    */
   ownClientIds?: string[];
 }
+
+const getNotificationTypeMeta = (type?: string): {
+  label: string;
+  badgeClass: string;
+  Icon: React.ComponentType<{ className?: string }>;
+} => {
+  switch (type) {
+    case 'transfer':
+      return {
+        label: 'نقل عميل',
+        badgeClass: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+        Icon: ArrowRightLeft,
+      };
+    case 'escalation':
+      return {
+        label: 'تصعيد مهام',
+        badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+        Icon: ShieldAlert,
+      };
+    case 'system':
+      return {
+        label: 'إشعار نظام',
+        badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+        Icon: Info,
+      };
+    default:
+      return {
+        label: 'تنبيه عام',
+        badgeClass: 'bg-slate-500/15 text-slate-300 border-slate-500/30',
+        Icon: User,
+      };
+  }
+};
+
+const formatNotificationDateTime = (iso?: string): string => {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return formatDateArabic(iso);
+  return d.toLocaleString('ar-EG', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+};
 
 type AlertFilter = 'all' | TaskAlert['alertType'];
 
@@ -106,11 +157,21 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
   alerts,
   notifications,
   markNotificationAsRead,
+  markNotificationsAsRead,
   onSelectClient,
   ownClientIds,
 }) => {
   const [activeTab, setActiveTab] = React.useState<'alerts' | 'notifications'>('notifications');
   const [markingAll, setMarkingAll] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   // Task alerts: grouped by client, with filters (the old list showed one big card per task, so a
   // few hundred late tasks made a list nobody could read).
@@ -207,13 +268,17 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
   const autoExpand = searching || groups.length <= 3;
   const isExpanded = (clientId: string) => expanded[clientId] ?? autoExpand;
 
-  // Marks every unread notification as read (the list and the counters update by themselves).
+  // Marks every unread notification as read via batched write (falls back to per-item if unavailable).
   const markAllAsRead = async () => {
     const unread = notifications.filter(n => !n.isRead);
     if (unread.length === 0 || markingAll) return;
     setMarkingAll(true);
     try {
-      await Promise.all(unread.map(n => Promise.resolve(markNotificationAsRead(n.id))));
+      if (markNotificationsAsRead) {
+        await markNotificationsAsRead(unread.map(n => n.id));
+      } else {
+        await Promise.all(unread.map(n => Promise.resolve(markNotificationAsRead(n.id))));
+      }
     } finally {
       setMarkingAll(false);
     }
@@ -598,63 +663,73 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                 </div>
               )}
               <div className="divide-y divide-[#27272A] border border-[#27272A] rounded-2xl overflow-hidden bg-[#18181B]/50">
-                {notifications.map(notif => (
-                  <div
-                    key={notif.id}
-                    onClick={() => {
-                      if (!notif.isRead) markNotificationAsRead(notif.id);
-                      if (notif.linkToClientId) {
-                        onSelectClient(notif.linkToClientId);
-                        onClose();
-                      }
-                    }}
-                    className={`p-4 flex items-start gap-3.5 cursor-pointer transition-colors relative group ${
-                      notif.isRead
-                        ? 'bg-[#18181B] hover:bg-[#202024]'
-                        : 'bg-[#18181B] hover:bg-[#202024]'
-                    }`}
-                  >
-                    {/* Unread indicator dot */}
-                    {!notif.isRead && (
-                      <span className="absolute top-4 right-2 w-2 h-2 rounded-full bg-[#6366F1] ring-4 ring-[#6366F1]/20 animate-pulse" />
-                    )}
+                {notifications.map(notif => {
+                  const typeMeta = getNotificationTypeMeta(notif.type);
+                  const TypeIcon = typeMeta.Icon;
+                  return (
+                    <div
+                      key={notif.id}
+                      onClick={() => {
+                        if (!notif.isRead) markNotificationAsRead(notif.id);
+                        if (notif.linkToClientId) {
+                          onSelectClient(notif.linkToClientId);
+                          onClose();
+                        }
+                      }}
+                      className={`p-4 flex items-start gap-3.5 cursor-pointer transition-colors relative group ${
+                        notif.isRead
+                          ? 'bg-[#141416] hover:bg-[#1C1C20] opacity-80'
+                          : 'bg-[#18181B] hover:bg-[#202024]'
+                      }`}
+                    >
+                      {/* Unread indicator dot */}
+                      {!notif.isRead && (
+                        <span
+                          aria-label="غير مقروء"
+                          className="absolute top-4 right-2 w-2 h-2 rounded-full bg-[#6366F1]"
+                        />
+                      )}
 
-                    {/* Left Icon */}
-                    <div className="w-9 h-9 rounded-full bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 flex items-center justify-center shrink-0 mt-0.5">
-                      <User className="w-4 h-4" />
-                    </div>
+                      {/* Type Icon */}
+                      <div className="w-9 h-9 rounded-full bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 flex items-center justify-center shrink-0 mt-0.5">
+                        <TypeIcon className="w-4 h-4" />
+                      </div>
 
-                    {/* Notification content */}
-                    <div className="flex-1 min-w-0 pr-1">
-                      <div className="flex items-start justify-between gap-2 mb-1">
-                        <h4 className="text-sm font-medium text-[#FAFAFA] group-hover:text-indigo-300 transition-colors truncate">
+                      {/* Notification content */}
+                      <div className="flex-1 min-w-0 pr-1">
+                        <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
+                          <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${typeMeta.badgeClass}`}>
+                            {typeMeta.label}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[10px] text-[#A1A1AA] shrink-0 font-mono tabular-nums whitespace-nowrap">
+                            <Clock className="w-3 h-3 opacity-70" />
+                            <span>{formatNotificationDateTime(notif.createdAt)}</span>
+                          </span>
+                        </div>
+                        <h4 className={`text-sm transition-colors truncate ${notif.isRead ? 'font-medium text-[#D4D4D8]' : 'font-bold text-[#FAFAFA] group-hover:text-indigo-300'}`}>
                           {notif.title}
                         </h4>
-                        {/* Date in top left */}
-                        <span className="text-[11px] text-[#71717A] shrink-0 font-mono whitespace-nowrap">
-                          {formatDateArabic(notif.createdAt)}
-                        </span>
+                        <p className="text-xs text-[#A1A1AA] leading-relaxed mt-0.5 line-clamp-2">
+                          {notif.message}
+                        </p>
+                        {/* Mark just this one as read without opening the client */}
+                        {!notif.isRead && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              markNotificationAsRead(notif.id);
+                            }}
+                            className="mt-2 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 -mr-1.5 text-[11px] font-bold text-indigo-300 transition-colors hover:bg-[#6366F1]/15 hover:text-white cursor-pointer"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>اجعلها مقروءة</span>
+                          </button>
+                        )}
                       </div>
-                      <p className="text-xs text-[#A1A1AA] leading-relaxed line-clamp-2">
-                        {notif.message}
-                      </p>
-                      {/* Mark just this one as read without opening the client */}
-                      {!notif.isRead && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            markNotificationAsRead(notif.id);
-                          }}
-                          className="mt-2 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 -mr-1.5 text-[11px] font-bold text-indigo-300 transition-colors hover:bg-[#6366F1]/15 hover:text-white cursor-pointer"
-                        >
-                          <Check className="w-3 h-3" />
-                          <span>اجعلها مقروءة</span>
-                        </button>
-                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
               </div>
             )

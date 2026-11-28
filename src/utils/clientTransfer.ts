@@ -1,36 +1,95 @@
 import { collection, doc, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
+import {
+  ClientDepartmentAssignments,
+  ClientDepartmentKey,
+  ClientTransferDepartmentRole,
+  TaskItem,
+} from '../types';
+import {
+  NOT_ASSIGNED_LABEL_AR,
+  applyClientTransferToTasks,
+  applyDepartmentAssignmentToTasks,
+  getClientDepartmentLabelAr,
+  getTransferDepartmentRoleLabel,
+  sanitizeClientDepartmentAssignments,
+} from './clientManagement';
+import { computeAssignedUserIds } from './assignedUsers';
+
+const BATCH_LIMIT = 400;
 
 /**
- * Moves a client to another employee — ONE implementation for the Users page and the
- * Operations page. They used to differ: one updated only `createdBy`, so the client card kept
- * showing the previous account manager. Everything is written in one atomic batch
- * (owner fields + notification + activity log entry).
+ * Moves a client to another employee — ONE implementation shared across Client Management,
+ * Client Form, and Users views.
+ *
+ * Updates the client owner/assignee fields (+ optional assignedDepartment), updates matching
+ * task documents in `clients/{clientId}/tasks` so Operations Kanban / Follow-up / Home
+ * immediately follow the new assignee (respecting department scoping), writes a transfer
+ * notification, and records a client activity log entry.
  */
 export async function transferClientToUser(params: {
   clientId: string;
   clientName: string;
+  clientCode?: string;
   targetUserId: string;
   targetUserName: string;
+  targetDepartmentRole?: ClientTransferDepartmentRole;
+  oldAssigneeName?: string;
+  oldDepartmentLabel?: string;
+  departmentAssignments?: ClientDepartmentAssignments | null;
+  clientTasks?: TaskItem[];
+  tasksMaterialized?: boolean;
   performedBy: string;
-}) {
-  const { clientId, clientName, targetUserId, targetUserName, performedBy } = params;
-  const now = new Date().toISOString();
-  const batch = writeBatch(db);
+}): Promise<{ updatedTaskCount: number }> {
+  const {
+    clientId,
+    clientName,
+    targetUserId,
+    targetUserName,
+    targetDepartmentRole,
+    oldAssigneeName,
+    oldDepartmentLabel,
+    departmentAssignments,
+    clientTasks,
+    performedBy,
+  } = params;
 
-  batch.update(doc(db, 'clients', clientId), {
+  const now = new Date().toISOString();
+  const effectiveRole: ClientTransferDepartmentRole = targetDepartmentRole || 'account_manager';
+  const roleLabel = getTransferDepartmentRoleLabel(effectiveRole);
+
+  // Determine which tasks should follow the new assignee while respecting department scoping
+  const { updatedTasks, updatedCount } = applyClientTransferToTasks(clientTasks || [], {
+    targetUserName,
+    targetDepartmentRole: effectiveRole,
+  });
+
+  // 1. Primary atomic batch: client doc + notification + activity log
+  const primaryBatch = writeBatch(db);
+  const clientUpdate: Record<string, any> = {
     createdBy: targetUserId,
+    assignedUserIds: computeAssignedUserIds({
+      createdBy: targetUserId,
+      departmentAssignments,
+    }),
     ownerName: targetUserName,
     assignedTo: targetUserName,
     assignedToName: targetUserName,
     accountManager: targetUserName,
     lastUpdated: now,
-  });
+  };
+  if (targetDepartmentRole) {
+    clientUpdate.assignedDepartment = targetDepartmentRole;
+  }
 
-  batch.set(doc(collection(db, 'notifications')), {
+  primaryBatch.update(doc(db, 'clients', clientId), clientUpdate);
+
+  primaryBatch.set(doc(collection(db, 'notifications')), {
     userId: targetUserId,
     title: 'تم نقل عميل جديد إليك',
-    message: `تم نقل العميل "${clientName}" إلى عهدتك من قبل ${performedBy}.`,
+    message: targetDepartmentRole
+      ? `تم نقل العميل "${clientName}" إلى عهدتك (${roleLabel}) من قبل ${performedBy}.`
+      : `تم نقل العميل "${clientName}" إلى عهدتك من قبل ${performedBy}.`,
     isRead: false,
     createdAt: now,
     type: 'transfer',
@@ -38,13 +97,156 @@ export async function transferClientToUser(params: {
   });
 
   const activityId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  batch.set(doc(db, 'clients', clientId, 'activities', activityId), {
+  const fromPart = oldAssigneeName
+    ? `من ${oldAssigneeName}${oldDepartmentLabel ? ` (${oldDepartmentLabel})` : ''} `
+    : '';
+  primaryBatch.set(doc(db, 'clients', clientId, 'activities', activityId), {
     id: activityId,
     action: 'نقل العميل',
-    details: `تم نقل العميل إلى ${targetUserName}`,
+    details: `تم نقل العميل ${fromPart}إلى ${targetUserName}${targetDepartmentRole ? ` (${roleLabel})` : ''}${updatedCount > 0 ? ` — وتحديث مسؤولية ${updatedCount} مهمة` : ''}`,
     createdAt: now,
     performedBy,
   });
 
-  await batch.commit();
+  // Include first chunk of task updates in the same atomic batch when small enough
+  const firstChunk = updatedTasks.slice(0, BATCH_LIMIT);
+  for (const task of firstChunk) {
+    const taskData: Record<string, any> = {};
+    Object.entries(task).forEach(([k, v]) => {
+      if (v !== undefined) taskData[k] = v;
+    });
+    taskData.id = task.id;
+    primaryBatch.set(doc(db, 'clients', clientId, 'tasks', task.id), taskData, { merge: true });
+  }
+
+  await primaryBatch.commit();
+
+  // Any remaining tasks beyond BATCH_LIMIT are committed in subsequent chunks
+  for (let i = BATCH_LIMIT; i < updatedTasks.length; i += BATCH_LIMIT) {
+    const chunkBatch = writeBatch(db);
+    const slice = updatedTasks.slice(i, i + BATCH_LIMIT);
+    for (const task of slice) {
+      const taskData: Record<string, any> = {};
+      Object.entries(task).forEach(([k, v]) => {
+        if (v !== undefined) taskData[k] = v;
+      });
+      taskData.id = task.id;
+      chunkBatch.set(doc(db, 'clients', clientId, 'tasks', task.id), taskData, { merge: true });
+    }
+    await chunkBatch.commit();
+  }
+
+  return { updatedTaskCount: updatedCount };
+}
+
+/**
+ * Updates ONLY a single department's responsible user on a client (`departmentAssignments[department]`).
+ *
+ * Guarantees:
+ * - Does NOT touch whole-client fields (`createdBy`, `ownerName`, `assignedTo`, `assignedToName`,
+ *   `accountManager`, `assignedDepartment`).
+ * - Updates ONLY that client's tasks belonging to `department` (leaves all other departments' tasks untouched).
+ * - When cleared (`targetUserId === ''` / `targetUserName === null`), removes the department key and clears
+ *   `assignedTo` on that department's tasks without inventing any fallback assignee.
+ */
+export async function updateClientDepartmentAssignment(params: {
+  clientId: string;
+  clientName: string;
+  department: ClientDepartmentKey;
+  targetUserId: string;
+  targetUserName: string | null;
+  oldUserName: string;
+  createdBy?: string | null;
+  nextDepartmentAssignments: ClientDepartmentAssignments;
+  clientTasks?: TaskItem[];
+  performedBy: string;
+}): Promise<{ updatedTaskCount: number }> {
+  const {
+    clientId,
+    clientName,
+    department,
+    targetUserId,
+    targetUserName,
+    oldUserName,
+    createdBy,
+    nextDepartmentAssignments,
+    clientTasks,
+    performedBy,
+  } = params;
+
+  const now = new Date().toISOString();
+  const deptLabelAr = getClientDepartmentLabelAr(department);
+  const sanitizedAssignments = sanitizeClientDepartmentAssignments(nextDepartmentAssignments);
+  const assignedUserIds = computeAssignedUserIds({
+    createdBy,
+    departmentAssignments: sanitizedAssignments,
+  });
+
+  // Update ONLY tasks in this single department
+  const { updatedTasks, updatedCount } = applyDepartmentAssignmentToTasks(clientTasks || [], {
+    department,
+    targetUserName,
+  });
+
+  const primaryBatch = writeBatch(db);
+  // Save `departmentAssignments`, `assignedUserIds`, and `lastUpdated` on the client document
+  primaryBatch.update(doc(db, 'clients', clientId), {
+    departmentAssignments: sanitizedAssignments,
+    assignedUserIds,
+    lastUpdated: now,
+  });
+
+  // Notify newly assigned user (when assigned to a real user)
+  if (targetUserId && targetUserName) {
+    primaryBatch.set(doc(collection(db, 'notifications')), {
+      userId: targetUserId,
+      title: `تم تعيينك مسؤول قسم ${deptLabelAr}`,
+      message: `تم تعيينك مسؤولاً عن قسم ${deptLabelAr} للعميل "${clientName}" من قبل ${performedBy}.`,
+      isRead: false,
+      createdAt: now,
+      type: 'transfer',
+      linkToClientId: clientId,
+    });
+  }
+
+  // Activity log on the client
+  const activityId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const newLabel = targetUserName || NOT_ASSIGNED_LABEL_AR;
+  primaryBatch.set(doc(db, 'clients', clientId, 'activities', activityId), {
+    id: activityId,
+    action: 'تعيين مسؤول قسم',
+    details: `تم تحديث مسؤول قسم ${deptLabelAr} من "${oldUserName}" إلى "${newLabel}"${
+      updatedCount > 0 ? ` — وتحديث ${updatedCount} مهمة في هذا القسم فقط` : ''
+    }`,
+    createdAt: now,
+    performedBy,
+  });
+
+  const firstChunk = updatedTasks.slice(0, BATCH_LIMIT);
+  for (const task of firstChunk) {
+    const taskData: Record<string, any> = {};
+    Object.entries(task).forEach(([k, v]) => {
+      if (v !== undefined) taskData[k] = v;
+    });
+    taskData.id = task.id;
+    primaryBatch.set(doc(db, 'clients', clientId, 'tasks', task.id), taskData, { merge: true });
+  }
+
+  await primaryBatch.commit();
+
+  for (let i = BATCH_LIMIT; i < updatedTasks.length; i += BATCH_LIMIT) {
+    const chunkBatch = writeBatch(db);
+    const slice = updatedTasks.slice(i, i + BATCH_LIMIT);
+    for (const task of slice) {
+      const taskData: Record<string, any> = {};
+      Object.entries(task).forEach(([k, v]) => {
+        if (v !== undefined) taskData[k] = v;
+      });
+      taskData.id = task.id;
+      chunkBatch.set(doc(db, 'clients', clientId, 'tasks', task.id), taskData, { merge: true });
+    }
+    await chunkBatch.commit();
+  }
+
+  return { updatedTaskCount: updatedCount };
 }

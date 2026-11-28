@@ -1,6 +1,7 @@
 import { toast } from 'react-hot-toast';
 import { auth } from '../firebase';
 import { logError } from './errorLog';
+import { ARABIC_ERRORS, getArabicErrorMessage } from './errorMessages';
 
 export enum OperationType {
   CREATE = 'create',
@@ -57,13 +58,11 @@ export function isNotFoundError(error: unknown): boolean {
 }
 
 /**
- * Tells the user that a save did NOT reach the database.
- * Previously these failures were only logged to the console, so the screen kept showing
- * a change that disappeared after a refresh.
+ * Tells the user that a save did NOT reach the database using consistent Arabic messages.
  */
 export function notifyWriteError(error: unknown) {
   if (isQuotaError(error)) {
-    toast('تعذّر الحفظ على السيرفر حالياً بسبب تجاوز حصة قاعدة البيانات. التعديل ظاهر عندك فقط وقد يضيع لو قفلت الصفحة.', {
+    toast(ARABIC_ERRORS.SAVE, {
       id: 'firestore-quota-error',
       icon: '⚠️',
       duration: 7000,
@@ -71,18 +70,18 @@ export function notifyWriteError(error: unknown) {
     return;
   }
   if (isPermissionError(error)) {
-    toast.error('ليس لديك صلاحية لتنفيذ هذا الإجراء، ولم يتم حفظ التعديل.', { id: 'firestore-permission-error' });
+    toast.error(ARABIC_ERRORS.PERMISSION, { id: 'firestore-permission-error' });
     return;
   }
-  if (errorText(error).includes('clients-not-loaded')) {
-    toast.error('بيانات العملاء لم تُحمّل من السيرفر بعد (الاتصال ضعيف أو مقطوع)، ولم يتم حفظ التعديل. حاول مرة أخرى بعد قليل.', { id: 'clients-not-loaded' });
+  if (isNotFoundError(error)) {
+    toast.error(ARABIC_ERRORS.NOT_FOUND, { id: 'firestore-not-found-error' });
     return;
   }
-  if (errorText(error).includes('tasks-not-loaded')) {
-    toast.error('مهام هذا العميل لم تُحمّل من السيرفر بعد (الاتصال ضعيف أو مقطوع)، ولم يتم حفظ التعديل. حاول مرة أخرى بعد قليل.', { id: 'tasks-not-loaded' });
+  if (errorText(error).includes('clients-not-loaded') || errorText(error).includes('tasks-not-loaded')) {
+    toast.error(ARABIC_ERRORS.NETWORK, { id: 'firestore-network-error' });
     return;
   }
-  toast.error('تعذّر حفظ التعديل، يرجى المحاولة مرة أخرى.', { id: 'firestore-write-error' });
+  toast.error(getArabicErrorMessage(error, { context: 'save' }), { id: 'firestore-write-error' });
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
