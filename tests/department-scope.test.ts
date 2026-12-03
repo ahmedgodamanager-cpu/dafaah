@@ -582,5 +582,68 @@ describe('Phase 8 — Department-Scoped Access (Single Source of Truth)', () => 
       expect(filterClientsByDepartmentScope([clientWithSocialPass], adminUser)[0].credentials?.socialAccounts?.length).toBe(4);
       expect(filterClientsByDepartmentScope([clientWithSocialPass], amUser)[0].credentials?.socialAccounts?.length).toBe(4);
     });
+
+    it('grants access to an active employee who is whole-client owner (createdBy) or departmentAssignments.account_manager on their assigned clients only', () => {
+      const r2OwnedByIkon = {
+        ...FICTIONAL_PREVIEW_CLIENTS.find((c) => c.id === PREVIEW_CLIENT_ID_RAMAH_R2)!,
+        clientNumber: '+966 50 111 2222',
+        createdBy: 'uid-ikon-am1',
+        departmentAssignments: {},
+      };
+      const r1AmAssignedToIkon = {
+        ...FICTIONAL_PREVIEW_CLIENTS.find((c) => c.id === PREVIEW_CLIENT_ID_SOOMI_R1)!,
+        clientNumber: '+966 53 641 3541',
+        createdBy: 'uid-someone-else',
+        departmentAssignments: {
+          account_manager: 'uid-ikon-am1',
+          social_media: 'uid-mariam-sm',
+        },
+      };
+      const otherClientUnassigned = {
+        ...FICTIONAL_PREVIEW_CLIENTS.find((c) => c.id === PREVIEW_CLIENT_ID_SOOMI_R1)!,
+        id: 'cli-other-client',
+        code: 'R9',
+        clientName: 'Other Unassigned Client',
+        createdBy: 'uid-other-owner',
+        departmentAssignments: { account_manager: 'uid-other-owner' },
+      };
+      const allClients = [r2OwnedByIkon, r1AmAssignedToIkon, otherClientUnassigned];
+
+      const ikonEmployee: ScopedUserProfile = {
+        uid: 'uid-ikon-am1',
+        id: 'uid-ikon-am1',
+        name: 'Ikonaccountmanager1',
+        role: 'employee',
+        departments: ['عام'],
+        departmentAssignment: null,
+      };
+
+      expect(isPendingOrUnassignedDepartmentUser(ikonEmployee, allClients)).toBe(false);
+      expect(canViewClientInDepartmentScope(ikonEmployee, r2OwnedByIkon)).toBe(true);
+      expect(canViewClientInDepartmentScope(ikonEmployee, r1AmAssignedToIkon)).toBe(true);
+      expect(canViewClientInDepartmentScope(ikonEmployee, otherClientUnassigned)).toBe(false);
+
+      const scoped = filterClientsByDepartmentScope(allClients, ikonEmployee);
+      expect(scoped.map((c) => c.id)).toEqual([PREVIEW_CLIENT_ID_RAMAH_R2, PREVIEW_CLIENT_ID_SOOMI_R1]);
+      expect(scoped[0].tasks.length).toBe(r2OwnedByIkon.tasks.length);
+      expect(scoped[0].clientNumber).toBe('+966 50 111 2222');
+      expect(canViewClientContactNumber(ikonEmployee, r2OwnedByIkon)).toBe(true);
+      expect(canViewClientContactNumber(ikonEmployee, otherClientUnassigned)).toBe(false);
+      expect(canViewSocialMediaCredentials(ikonEmployee, r1AmAssignedToIkon)).toBe(true);
+
+      // Explicitly pending employee stays strictly blocked even if listed as createdBy / account_manager
+      const pendingOwner: ScopedUserProfile = {
+        ...ikonEmployee,
+        departmentAssignment: {
+          department: 'social_media',
+          clientIds: [PREVIEW_CLIENT_ID_RAMAH_R2],
+          status: 'pending',
+        },
+      };
+      expect(isPendingOrUnassignedDepartmentUser(pendingOwner, allClients)).toBe(true);
+      expect(filterClientsByDepartmentScope(allClients, pendingOwner)).toEqual([]);
+      expect(canViewClientInDepartmentScope(pendingOwner, r2OwnedByIkon)).toBe(false);
+    });
   });
 });
+

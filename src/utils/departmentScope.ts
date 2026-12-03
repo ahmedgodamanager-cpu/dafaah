@@ -251,11 +251,16 @@ export function isDepartmentScopedUser(user: ScopedUserProfile | null | undefine
  *   `client_portal`, and `pending`: false.
  */
 export function canViewClientContactNumber(
-  user: ScopedUserProfile | null | undefined
+  user: ScopedUserProfile | null | undefined,
+  clientOrId?: ClientWithDeptAssignments | string | null
 ): boolean {
   if (!user) return false;
   const role = resolveUserRole(user);
-  return role === 'admin' || role === 'account_manager';
+  if (role === 'admin' || role === 'account_manager') return true;
+  if (clientOrId !== undefined && isUserWholeClientAssignee(clientOrId, user)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -263,7 +268,8 @@ export function canViewClientContactNumber(
  * - `admin` and `account_manager`: true.
  * - Department-scoped staff (`employee` / `department_head`): true ONLY when `'social_media'`
  *   is among their allowed departments (for `clientOrId` when provided, or their approved
- *   department assignment). SEO (`سيو`) and Media Buying (`ميديا باينج`) employees always get `false`.
+ *   department assignment), OR when they are the whole-client owner / Account Manager for `clientOrId`.
+ *   SEO (`سيو`) and Media Buying (`ميديا باينج`) employees always get `false`.
  * - `client_portal`, `pending`, or unassigned users: false.
  */
 export function canViewSocialMediaCredentials(
@@ -291,6 +297,7 @@ export function canViewSocialMediaCredentials(
 
   if (hasExplicitlyPendingDepartmentAssignment(user)) return false;
   if (clientOrId !== undefined) {
+    if (isUserWholeClientAssignee(clientOrId, user)) return true;
     return getAllowedDepartmentsForClient(user, clientOrId).includes('social_media');
   }
   return false;
@@ -343,10 +350,13 @@ export function isPendingOrUnassignedDepartmentUser(
   if (hasExplicitlyPendingDepartmentAssignment(user)) return true;
 
   if (Array.isArray(clients)) {
-    const hasDirectClientDeptAssignment = clients.some(
-      (c) => !c.isDeleted && getUserAssignedDepartmentsOnClient(c, user).length > 0
+    const hasDirectClientAssignment = clients.some(
+      (c) =>
+        !c.isDeleted &&
+        (isUserWholeClientAssignee(c, user) ||
+          getUserAssignedDepartmentsOnClient(c, user).length > 0)
     );
-    if (hasDirectClientDeptAssignment) return false;
+    if (hasDirectClientAssignment) return false;
   }
 
   return true;
@@ -383,6 +393,8 @@ export function clientMatchesAssignedIds(
 
 type ClientWithDeptAssignments = Pick<Client, 'id' | 'code' | 'clientName'> & {
   departmentAssignments?: Client['departmentAssignments'];
+  createdBy?: string | null;
+  assignedTo?: string | null;
 };
 
 function getScopedUserId(user: ScopedUserProfile | null | undefined): string {
@@ -394,6 +406,44 @@ function hasExplicitlyPendingDepartmentAssignment(
   user: ScopedUserProfile | null | undefined
 ): boolean {
   return user?.departmentAssignment?.status === 'pending';
+}
+
+/**
+ * Returns true when an active (non-pending) user without a single-department
+ * `user.departmentAssignment` is explicitly assigned as the whole-client owner or
+ * Account Management responsible on `client`:
+ *   - `client.departmentAssignments?.account_manager === userUid`, OR
+ *   - `client.createdBy === userUid`, OR
+ *   - `client.assignedTo === userUid`.
+ *
+ * Strictly fail-closed:
+ * - Always `false` for pending users (`departmentAssignment.status === 'pending'`).
+ * - Always `false` when the user has an approved single-department `user.departmentAssignment`.
+ * - Never matches Social Media / SEO / Media Buying specialist assignments.
+ */
+export function isUserWholeClientAssignee(
+  client: ClientWithDeptAssignments | string | null | undefined,
+  user: ScopedUserProfile | null | undefined
+): boolean {
+  if (!client || typeof client === 'string' || !user) return false;
+  if (hasExplicitlyPendingDepartmentAssignment(user)) return false;
+  if (getApprovedDepartmentAssignment(user) !== null) return false;
+  const userUid = getScopedUserId(user);
+  if (!userUid) return false;
+
+  const amUid =
+    typeof client.departmentAssignments?.account_manager === 'string'
+      ? client.departmentAssignments.account_manager.trim()
+      : '';
+  if (amUid && amUid === userUid) return true;
+
+  const creatorUid = typeof client.createdBy === 'string' ? client.createdBy.trim() : '';
+  if (creatorUid && creatorUid === userUid) return true;
+
+  const assignedToUid = typeof client.assignedTo === 'string' ? client.assignedTo.trim() : '';
+  if (assignedToUid && assignedToUid === userUid) return true;
+
+  return false;
 }
 
 /**
@@ -531,6 +581,7 @@ export function canViewDepartment(
 
   if (hasExplicitlyPendingDepartmentAssignment(user)) return false;
   if (clientOrId !== undefined) {
+    if (isUserWholeClientAssignee(clientOrId, user)) return true;
     return getUserAssignedDepartmentsOnClient(clientOrId, user).includes(normalized);
   }
   return false;
@@ -549,6 +600,7 @@ export function canViewClientInDepartmentScope(
     return role === 'admin' || role === 'account_manager' || role === 'client_portal';
   }
 
+  if (isUserWholeClientAssignee(clientOrId, user)) return true;
   return getAllowedDepartmentsForClient(user, clientOrId).length > 0;
 }
 
@@ -556,6 +608,7 @@ export function canViewClientInDepartmentScope(
  * Filters tasks by department scope (and optional client context).
  * - Non-department-scoped users (Admin, Account Manager): returns all tasks unchanged.
  * - Pending/unassigned department user: returns [].
+ * - Whole-client assignee (owner / Account Manager on `client`): returns all tasks for that client.
  * - Approved department user (or active employee explicitly assigned to a department on `client`):
  *   returns ONLY tasks whose `category` matches their allowed department(s) for that client.
  */
@@ -590,6 +643,10 @@ export function filterTasksByDepartmentScope<
 
       return true;
     });
+  }
+
+  if (isUserWholeClientAssignee(clientOrId, user)) {
+    return [...tasks];
   }
 
   const allowedDepts = getAllowedDepartmentsForClient(user, clientOrId);
@@ -641,6 +698,10 @@ export function filterCredentialsByDepartmentScope(
     sallaAccounts: [],
     wordpressSites: [],
   };
+
+  if (isUserWholeClientAssignee(clientOrId, user)) {
+    return credentials;
+  }
 
   let allowedDepts: DepartmentId[] = [];
   const approved = getApprovedDepartmentAssignment(user);
@@ -764,12 +825,17 @@ export function filterClientsByDepartmentScope(
     return [...clients];
   }
 
-  const stripContact = !canViewClientContactNumber(user);
   const scoped: Client[] = [];
   for (const client of clients) {
+    if (isUserWholeClientAssignee(client, user)) {
+      scoped.push(client);
+      continue;
+    }
+
     const allowedDepts = getAllowedDepartmentsForClient(user, client);
     if (allowedDepts.length === 0) continue;
 
+    const stripContact = !canViewClientContactNumber(user, client);
     const scopedTasks = filterTasksByDepartmentScope(client.tasks || [], user, client);
     const scopedCredentials = filterCredentialsByDepartmentScope(client.credentials, user, client);
     const scopedActivations = (client.dailyActivations || []).filter((act) => {
@@ -809,6 +875,8 @@ export function filterFollowUpsByDepartmentScope<
 
   return items.filter((item) => {
     const clientTarget = item.client ?? item.clientId;
+    if (isUserWholeClientAssignee(clientTarget, user)) return true;
+
     const allowedDepts = getAllowedDepartmentsForClient(user, clientTarget);
     if (allowedDepts.length === 0) return false;
 
@@ -838,6 +906,8 @@ export function filterCalendarEventsByDepartmentScope<
 
   return events.filter((event) => {
     const clientTarget = event.client ?? event.clientId;
+    if (isUserWholeClientAssignee(clientTarget, user)) return true;
+
     const allowedDepts = getAllowedDepartmentsForClient(user, clientTarget);
     if (allowedDepts.length === 0) return false;
 
@@ -871,6 +941,8 @@ export function filterReportRowsByDepartmentScope<
     const deptRaw = row.category ?? row.department;
 
     if (clientTarget) {
+      if (isUserWholeClientAssignee(clientTarget, user)) return true;
+
       const allowedDepts = getAllowedDepartmentsForClient(user, clientTarget);
       if (allowedDepts.length === 0) return false;
       if (deptRaw) {
@@ -912,6 +984,8 @@ export function filterNotificationsByDepartmentScope<
 
     const matchedClient = clients.find((c) => c.id === notif.linkToClientId);
     const target = matchedClient ?? notif.linkToClientId;
+    if (isUserWholeClientAssignee(target, user)) return true;
+
     const allowedDepts = getAllowedDepartmentsForClient(user, target);
     if (allowedDepts.length === 0) return false;
 

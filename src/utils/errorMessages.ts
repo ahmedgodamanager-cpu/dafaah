@@ -57,7 +57,13 @@ export function getArabicErrorMessage(
     return ARABIC_ERRORS.PERMISSION;
   }
 
-  // 4. Auth / session expired
+  // 4. Auth / popup / session expired
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'تم إلغاء نافذة تسجيل الدخول قبل إتمام العملية';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'تم حظر نافذة تسجيل الدخول من المتصفح، يرجى السماح بالنوافذ المنبثقة والمحاولة مرة أخرى';
+  }
   if (
     status === 401 ||
     code === 'unauthenticated' ||

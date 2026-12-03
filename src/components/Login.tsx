@@ -35,6 +35,16 @@ export const Login: React.FC = () => {
         });
       }
     } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        // User intentionally closed or superseded the sign-in popup; reset quietly without logging an error.
+        setError(null);
+        return;
+      }
+      if (code === 'auth/popup-blocked') {
+        setError(getArabicErrorMessage(err, { context: 'auth' }));
+        return;
+      }
       console.error(err);
       setError(getArabicErrorMessage(err, { context: 'auth' }));
     } finally {

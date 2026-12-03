@@ -10,6 +10,7 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
+  ArrowLeftRight,
   BarChart3,
   Archive,
   Bell,
@@ -204,7 +205,7 @@ export function AppPageTransition({
   );
 }
 
-export type AppView = "dashboard" | "operations" | "activations" | "calendar" | "reports" | "archive" | "users" | "audit" | "exports" | "portal";
+export type AppView = "dashboard" | "operations" | "activations" | "calendar" | "reports" | "archive" | "users" | "transfers" | "audit" | "exports" | "portal";
 type View = AppView;
 interface AppHeaderProps {
   searchQuery: string;
@@ -289,7 +290,12 @@ export function AppHeader(props: AppHeaderProps) {
     { id: "calendar" as const, label: "التقويم", icon: Calendar },
     { id: "reports" as const, label: "التقارير", icon: BarChart3 },
     { id: "archive" as const, label: "الأرشيف", icon: Archive },
-    ...(props.userRole === 'admin' ? [{ id: "users" as const, label: "المستخدمين", icon: Users }] : []),
+    ...(props.userRole === 'admin'
+      ? [
+          { id: "transfers" as const, label: "نقل العملاء", icon: ArrowLeftRight },
+          { id: "users" as const, label: "المستخدمين", icon: Users },
+        ]
+      : []),
   ];
   return (
     <>

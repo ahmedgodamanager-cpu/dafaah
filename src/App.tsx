@@ -63,6 +63,7 @@ const CalendarView = lazy(() => import('./components/CalendarView').then(m => ({
 const AuditLogView = lazy(() => import('./components/AuditLogView').then(m => ({ default: m.AuditLogView })));
 const ExportCenterView = lazy(() => import('./components/ExportCenterView').then(m => ({ default: m.ExportCenterView })));
 const ClientManagementSection = lazy(() => import('./components/ClientManagementSection').then(m => ({ default: m.ClientManagementSection })));
+const AdminClientTransferPage = lazy(() => import('./components/AdminClientTransferPage').then(m => ({ default: m.AdminClientTransferPage })));
 
 interface CompanyAccordionSectionProps {
   company: string;
@@ -1244,12 +1245,16 @@ export default function App() {
     if (selectedClient) {
       if (activeView === 'archive') {
         breadcrumbs.push({ label: 'أرشيف العملاء', onClick: handleBackFromDetail, isLast: false });
+      } else if (activeView === 'transfers' && isAdmin) {
+        breadcrumbs.push({ label: 'مركز نقل وتوزيع العملاء', onClick: handleBackFromDetail, isLast: false });
       } else if (activeView === 'dashboard' && homeSection === 'management' && isAdmin) {
         breadcrumbs.push({ label: 'إدارة العملاء', onClick: handleBackFromDetail, isLast: false });
       }
       breadcrumbs.push({ label: selectedClient.clientName, onClick: undefined, isLast: true });
     } else if (isHomeManagement) {
       breadcrumbs.push({ label: 'إدارة العملاء', onClick: undefined, isLast: true });
+    } else if (activeView === 'transfers' && isAdmin) {
+      breadcrumbs.push({ label: 'مركز نقل وتوزيع العملاء', onClick: undefined, isLast: true });
     } else if (activeView === 'activations') {
       breadcrumbs.push({ label: 'التفعيلات اليومية', onClick: undefined, isLast: true });
     } else if (activeView === 'reports') {
@@ -1401,7 +1406,7 @@ export default function App() {
             <CalendarSkeleton />
           ) : activeView === 'reports' ? (
             <ReportsSkeleton />
-          ) : activeView === 'users' || activeView === 'audit' ? (
+          ) : activeView === 'users' || activeView === 'audit' || activeView === 'transfers' ? (
             <TableSkeleton rows={6} columns={5} />
           ) : (
             <DashboardSkeleton />
@@ -1489,6 +1494,13 @@ export default function App() {
             ) : activeView === 'calendar' ? (
               <CalendarView 
                 clients={activeClientsList}
+                onSelectClient={handleSelectClient}
+              />
+            ) : activeView === 'transfers' && isAdmin ? (
+              <AdminClientTransferPage
+                clients={clients}
+                existingUsers={existingUsersList}
+                usersMap={systemUsers}
                 onSelectClient={handleSelectClient}
               />
             ) : activeView === 'users' && isAdmin ? (

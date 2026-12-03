@@ -15,6 +15,7 @@ import {
   sanitizeClientDepartmentAssignments,
 } from './clientManagement';
 import { computeAssignedUserIds } from './assignedUsers';
+import type { ClientReassignmentPlan } from './bulkTransfer';
 
 const BATCH_LIMIT = 400;
 
@@ -250,3 +251,131 @@ export async function updateClientDepartmentAssignment(params: {
 
   return { updatedTaskCount: updatedCount };
 }
+
+/**
+ * Executes a deterministic `ClientReassignmentPlan` (produced by `buildClientReassignmentPlan`)
+ * atomically in Firestore:
+ * - Updates `clients/{clientId}` (`departmentAssignments`, `assignedUserIds`, `lastUpdated`, and
+ *   whole-client owner fields only when `plan.transferWholeClient` is true). Never touches
+ *   `credentials` or `isDeleted`.
+ * - Updates ONLY the tasks in `plan.updatedTasks` in chunks of `BATCH_LIMIT`.
+ * - Appends 1 `clients/{clientId}/activities` record describing the exact transfer scope.
+ * - Writes 1 `notifications` entry for the newly assigned user (when not an unassign action).
+ */
+export async function executeClientReassignment(params: {
+  plan: ClientReassignmentPlan;
+  targetUserId: string;
+  targetUserName: string | null;
+  sourceLabelAr: string;
+  scopeLabelAr: string;
+  performedBy: string;
+}): Promise<{
+  changed: boolean;
+  updatedTaskCount: number;
+  changedDepartments: ClientDepartmentKey[];
+  transferWholeClient: boolean;
+}> {
+  const {
+    plan,
+    targetUserId,
+    targetUserName,
+    sourceLabelAr,
+    scopeLabelAr,
+    performedBy,
+  } = params;
+
+  if (!plan.hasChanges) {
+    return {
+      changed: false,
+      updatedTaskCount: 0,
+      changedDepartments: [],
+      transferWholeClient: false,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const primaryBatch = writeBatch(db);
+
+  const clientUpdate: Record<string, any> = {
+    departmentAssignments: plan.nextDepartmentAssignments,
+    assignedUserIds: plan.nextAssignedUserIds,
+    lastUpdated: now,
+  };
+
+  if (plan.transferWholeClient && plan.nextCreatedBy && targetUserName) {
+    clientUpdate.createdBy = plan.nextCreatedBy;
+    clientUpdate.ownerName = targetUserName;
+    clientUpdate.assignedTo = targetUserName;
+    clientUpdate.assignedToName = targetUserName;
+    clientUpdate.accountManager = targetUserName;
+  }
+
+  primaryBatch.update(doc(db, 'clients', plan.clientId), clientUpdate);
+
+  const deptNames = plan.changedDepartments.map((d) => getClientDepartmentLabelAr(d));
+  const movedParts: string[] = [];
+  if (plan.transferWholeClient) movedParts.push('المسؤول الكلي للعميل');
+  if (deptNames.length > 0) movedParts.push(deptNames.join('، '));
+  const movedSummary = movedParts.join(' + ') || scopeLabelAr;
+
+  const destinationLabel = targetUserName || NOT_ASSIGNED_LABEL_AR;
+
+  if (!plan.isUnassignAction && targetUserId && targetUserName) {
+    primaryBatch.set(doc(collection(db, 'notifications')), {
+      userId: targetUserId,
+      title: plan.transferWholeClient
+        ? 'تم نقل عميل إليك'
+        : `تم تعيينك على عميل (${movedSummary})`,
+      message: `تم نقل (${movedSummary}) للعميل "${plan.clientName}" إليك من قبل ${performedBy}.`,
+      isRead: false,
+      createdAt: now,
+      type: 'transfer',
+      linkToClientId: plan.clientId,
+    });
+  }
+
+  const activityId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  primaryBatch.set(doc(db, 'clients', plan.clientId, 'activities', activityId), {
+    id: activityId,
+    action: plan.transferWholeClient ? 'نقل العميل' : 'تعيين مسؤول قسم',
+    details: `تم نقل (${movedSummary}) من "${sourceLabelAr}" إلى "${destinationLabel}"${
+      plan.affectedTaskCount > 0 ? ` — وتحديث ${plan.affectedTaskCount} مهمة` : ''
+    }`,
+    createdAt: now,
+    performedBy,
+  });
+
+  const firstChunk = plan.updatedTasks.slice(0, BATCH_LIMIT);
+  for (const task of firstChunk) {
+    const taskData: Record<string, any> = {};
+    Object.entries(task).forEach(([k, v]) => {
+      if (v !== undefined) taskData[k] = v;
+    });
+    taskData.id = task.id;
+    primaryBatch.set(doc(db, 'clients', plan.clientId, 'tasks', task.id), taskData, { merge: true });
+  }
+
+  await primaryBatch.commit();
+
+  for (let i = BATCH_LIMIT; i < plan.updatedTasks.length; i += BATCH_LIMIT) {
+    const chunkBatch = writeBatch(db);
+    const slice = plan.updatedTasks.slice(i, i + BATCH_LIMIT);
+    for (const task of slice) {
+      const taskData: Record<string, any> = {};
+      Object.entries(task).forEach(([k, v]) => {
+        if (v !== undefined) taskData[k] = v;
+      });
+      taskData.id = task.id;
+      chunkBatch.set(doc(db, 'clients', plan.clientId, 'tasks', task.id), taskData, { merge: true });
+    }
+    await chunkBatch.commit();
+  }
+
+  return {
+    changed: true,
+    updatedTaskCount: plan.affectedTaskCount,
+    changedDepartments: plan.changedDepartments,
+    transferWholeClient: plan.transferWholeClient,
+  };
+}
+

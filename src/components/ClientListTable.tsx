@@ -106,7 +106,7 @@ const ClientTableRow = React.memo<ClientTableRowProps>(({
 
   const { user, profile, claimRole } = useAuth();
   const canShowAssigned = isManagerUser(user, profile, claimRole);
-  const canSeeContactNumber = canViewClientContactNumber(profile);
+  const canSeeContactNumber = canViewClientContactNumber(profile, client);
   const assignedName = useMemo(() => {
     if (client.createdBy && usersMap && usersMap[client.createdBy]) {
       return usersMap[client.createdBy];
@@ -313,7 +313,9 @@ export const ClientListTable: React.FC<ClientListTableProps> = React.memo(({
   usersMap,
 }) => {
   const { profile } = useAuth();
-  const canSeeContactNumber = canViewClientContactNumber(profile);
+  const canSeeContactNumber =
+    canViewClientContactNumber(profile) ||
+    clients.some((c) => canViewClientContactNumber(profile, c));
   const [activeMenu, setActiveMenu] = useState<{
     clientId: string;
     client: Client;

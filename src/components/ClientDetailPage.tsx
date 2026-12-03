@@ -205,7 +205,7 @@ export const ClientDetailPage: React.FC<ClientDetailPageProps> = ({
   const canManagePortals =
     effectiveRole === 'admin' || effectiveRole === 'account_manager';
   const isDeptScoped = isDepartmentScopedUser(profile);
-  const canSeeContactNumber = canViewClientContactNumber(profile);
+  const canSeeContactNumber = canViewClientContactNumber(profile, client);
   const isPendingDeptUser = isPendingOrUnassignedDepartmentUser(profile, [client]);
   const canAccessThisClient = canViewClientInDepartmentScope(profile, client);
   const canManageHoldDirect = canDirectlyManageHold(effectiveRole);

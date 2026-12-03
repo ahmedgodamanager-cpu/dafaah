@@ -81,7 +81,7 @@ export const ClientCard: React.FC<ClientCardProps> = React.memo(({
 }) => {
   const { user, profile, claimRole, effectiveRole } = useAuth();
   const [isCredentialsOpen, setIsCredentialsOpen] = useState(false);
-  const canSeeContactNumber = canViewClientContactNumber(profile);
+  const canSeeContactNumber = canViewClientContactNumber(profile, client);
   const resolvedRole = currentUserRole ? mapLegacyRole(currentUserRole) : undefined;
   const canShowAssignedBadge = resolvedRole
     ? (resolvedRole === 'admin' || resolvedRole === 'department_head' || resolvedRole === 'account_manager')
